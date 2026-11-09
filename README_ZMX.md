@@ -100,17 +100,50 @@ MiSTer OSD 메뉴(`F12`)에서 ZMX 브리지의 동작 모드를 자유롭게 �
 
 ---
 
-## 5. SPI 실시간 핸드셰이크 프로토콜 (`EXT_BUS`)
+## 5. 하이브리드 통신 및 고속 롬 핸드오프 아키텍처
 
-### 5.1 SPI 커맨드 사양
-| 커맨드 | 값 | 송수신 데이터 | 설명 |
+### 5.1 아키텍처 개요: 런처(I/O 브리지) + 게임(FPGA 직접 하드웨어 실행)
+기존의 모든 메모리 사이클마다 CPU WAIT를 걸어 SPI로 데이터를 읽고 쓰던 방식은 SPI 라운드트립 지연시간으로 인해 실제 게임 플레이 시 심각한 병목이 발생했습니다.
+이를 해결하기 위해 **이원화된 고속 하이브리드 아키텍처**를 적용했습니다:
+
+1. **런처 및 메뉴 탐색 단계**:
+   - `zmx_bridge`가 가상 슬롯 I/O 및 메뉴 메모리 사이클을 SPI를 통해 ARM HPS(`zmxdrive.zxl`)와 실시간 인터페이스합니다.
+2. **게임 롬 실행 명령 시**:
+   - `zmxdrive`의 `RPMPROM16` 런처가 선택된 롬 파일을 읽고 매퍼 종류를 판별한 후, FPGA 전용 ROM 전달 프로토콜(`CMD_ZMX_ROM_START / DATA / END`)을 통해 SDRAM 카트리지 영역(`0x500000` for Slot 1, `0x400000` for Slot 2)으로 전체 롬을 초고속 스트리밍 전송합니다.
+3. **하드웨어 매퍼 실행 단계**:
+   - 전송이 완료되면 `zmx_bridge`가 카트리지 영역에 대한 SPI 가로채기(`slot_mem`)를 비활성화하고 코어 리셋을 인가합니다.
+   - 이후 MSX의 메인 CPU(Z80/R800)는 **0 WAIT 상태로 FPGA 하드웨어 매퍼(`megaram.vhd`)를 직접 구동**하여 네이티브 실기 100% 동일 속도로 게임을 실행합니다.
+
+---
+
+## 6. 지원 하드웨어 매퍼 (`megaram.vhd`)
+
+FPGA 내부의 `megaram` 블록이 3비트 `mapsel` 제어를 통해 다음 5가지 표준 매퍼를 하드웨어적으로 완벽 지원합니다:
+
+| 매퍼 ID | 매퍼 형식 (`mapsel`) | 뱅크 크기 | 뱅크 스위칭 주소 및 특징 |
+| :---: | :--- | :---: | :--- |
+| **`0`** | **Konami SCC / SCC+** (`000`) | 8KB | `5000h`, `7000h`, `9000h`, `B000h` / `9800h`, `B800h` SCC 사운드 웨이브 지원 |
+| **`1`** | **ASCII-8K** (`001`) | 8KB | `6000h`, `6800h`, `7000h`, `7800h` 뱅크 선택 / 최대 2MB 롬 및 SRAM 지원 |
+| **`2`** | **Konami 4 (without SCC)** (`010`) | 8KB | Bank 0(4000h-5FFFh) 고정(0), `6000h`(Bank 1), `8000h`(Bank 2), `A000h`(Bank 3) / SCC 사운드 차단 |
+| **`3`** | **ASCII-16K** (`011`) | 16KB | `6000h`(Page 1), `7000h`(Page 2) 뱅크 선택 |
+| **`4`** | **Plain ROM** (`100`) | 비뱅크 | 16KB / 32KB / 48KB / 64KB 선형 매핑, 뱅크 레지스터 쓰기 차단 |
+
+---
+
+## 7. SPI 프로토콜 사양 (`EXT_BUS`)
+
+### 7.1 SPI 커맨드 세트
+| 커맨드 | 값 | 페이로드 | 동작 설명 |
 | :--- | :---: | :--- | :--- |
-| `CMD_ZMX_POLL` | `0x68` | `[15:8]`: cmd, `[0]`: pending | FPGA에 대기 중인 트랜잭션 요청 폴링 |
-| `CMD_ZMX_ADDR` | `0x69` | `addr` (16비트), `wdata` (8비트) | 대상 메모리/IO 주소 및 쓰기 데이터 수신 |
-| `CMD_ZMX_RESP` | `0x6A` | `rdata` (8비트) | HPS `msxread()` 처리 결과를 FPGA로 반환 |
+| `CMD_ZMX_POLL` | `0x68` | `[15:8]`: cmd, `[0]`: pending | 실시간 메모리/IO 요청 폴링 (런처 모드) |
+| `CMD_ZMX_ADDR` | `0x69` | `addr` (16비트), `wdata` (8비트) | 실시간 주소 및 쓰기 데이터 수신 |
+| `CMD_ZMX_RESP` | `0x6A` | `rdata` (8비트) | 실시간 읽기 응답 반환 및 CPU WAIT 해제 |
+| **`CMD_ZMX_ROM_START`** | **`0x70`** | `[10:8]`: mapper_type, `[0]`: slot | ROM 스트리밍 개시, CPU 일시정지, SDRAM 쓰기 채널 획득 |
+| **`CMD_ZMX_ROM_DATA`** | **`0x71`** | `[15:0]`: 16비트 워드 데이터 | SDRAM 2바이트 순차 고속 기록 (주소 자동 증가) |
+| **`CMD_ZMX_ROM_END`** | **`0x72`** | 없음 | ROM 전송 완료, `rom_active` 래치, 하드웨어 구동을 위한 약 23ms 클린 코어 리셋 트리거 |
 
-### 5.2 2단계 Full-Duplex 핸드셰이크 시퀀스
-HPS와 FPGA 간의 16비트 SPI 통신은 다음 순서로 엄격하게 동기화됩니다:
+### 7.2 런처 실시간 메모리/IO 핸드셰이크 시퀀스
+런처 모드(ROM 실행 전)에서 HPS와 FPGA 간의 16비트 SPI 통신은 다음 순서로 동기화됩니다:
 ```
 [HPS: Main_MiSTer]                                    [FPGA: zmx_bridge]
        │                                                      │
@@ -137,15 +170,46 @@ HPS와 FPGA 간의 16비트 SPI 통신은 다음 순서로 엄격하게 동기�
        │                                                      │  cpu_wait_n <= 1 (WAIT 해제!)
 ```
 
-### 5.3 초고속 세이프티 타임아웃 (~93µs)
-- Z80 CPU 클럭(21.48MHz) 기준 **2,000 클럭 (약 93µs)** 동안 HPS 응답이 없으면 타임아웃이 발동합니다.
+### 7.3 고속 롬 스트리밍 시퀀스
+사용자가 런처에서 게임 롬을 선택했을 때 고속으로 SDRAM에 전송하는 시퀀스입니다:
+```
+[HPS: zmxdrive]                                       [FPGA: zmx_bridge]
+       │                                                      │
+       │── 1. spi_uio_cmd_cont(CMD_ZMX_ROM_START) ───────────>│ rom_req <= 1 (CPU WAIT 강제 정지)
+       │── 2. spi_w({mapper_type, slot}) ────────────────────>│ rom_slot, rom_map 설정, rom_addr <= 0
+       │   DisableIO()                                        │
+       │                                                      │
+       │── 3. spi_uio_cmd_cont(CMD_ZMX_ROM_DATA) ────────────>│
+       │── 4. spi_w(word_0) ─────────────────────────────────>│ SDRAM[rom_addr++] <= byte0, byte1
+       │   ... (전체 롬 데이터 연속 16비트 워드 전송)          │
+       │   DisableIO()                                        │
+       │                                                      │
+       │── 5. spi_uio_cmd_cont(CMD_ZMX_ROM_END) ─────────────>│ rom_req <= 0 (SDRAM 채널 해제)
+       │── 6. spi_w(0) ──────────────────────────────────────>│ rom_active <= 1 (하드웨어 매퍼 온)
+       │   DisableIO()                                        │ core_reset 트리거 (~23ms)
+       │                                                      │ 
+       │   [MSX 코어가 전송된 롬으로 리셋되어 즉시 게임 부팅!] │ (0 WAIT 네이티브 속도 실행)
+```
+
+### 7.4 초고속 세이프티 타임아웃 (~93µs)
+- 런처 모드에서 Z80 CPU 클럭(21.48MHz) 기준 **2,000 클럭 (약 93µs)** 동안 HPS 응답이 없으면 타임아웃이 발동합니다.
 - 타임아웃 발생 시 즉시 `cpu_wait_n <= 1`로 CPU를 릴리즈하고 오픈 버스 기본값(`0xFF`)을 반환하여, **부팅 시 슬롯 검색에서 지연이 누적되어 화면이 멈추는 문제를 완벽 차단**합니다.
+
+### 7.5 리셋 시 카트리지 메모리 보존
+`emsx_top.vhd`의 초기화 시퀀서(`RstSeq`)에서 `pRomActive1` 또는 `pRomActive2`가 활성화된 경우 슬롯 영역(`0x500000`, `0x400000`)의 SDRAM 초기화 클리어링을 건너뛰도록 처리되어, 게임 실행 시 코어가 리셋되어도 전송된 롬이 손상되지 않고 즉시 부팅됩니다.
 
 ---
 
-## 6. 빌드 및 배포 가이드
+## 8. 빌드 및 배포 가이드
 
-### 6.1 `Main_MiSTer` 크로스 컴파일
+### 8.1 ZMXDRIVE 엔진 빌드 (`RPMP2`)
+```bash
+cd /home/msx/RPMP2/zmx
+make
+# 결과물: zmxdrive.zxl
+```
+
+### 8.2 `Main_MiSTer` 크로스 컴파일
 ```bash
 cd /home/msx/Main_MiSTer
 export PATH=/home/msx/Main_MiSTer/gcc-arm-10.2-2020.11-x86_64-arm-none-linux-gnueabihf/bin:$PATH
@@ -153,7 +217,7 @@ make -j$(nproc)
 # 결과물: bin/MiSTer
 ```
 
-### 6.2 `MSX_MiSTer` FPGA 코어 컴파일 (Quartus Prime)
+### 8.3 `MSX_MiSTer` FPGA 코어 컴파일 (Quartus Prime)
 ```bash
 cd /home/msx/MSX_MiSTer
 export PATH=/home/msx/intelFPGA_lite/23.1std/quartus/bin:$PATH
@@ -161,7 +225,7 @@ quartus_sh --flow compile MSX
 # 결과물: output_files/MSX.rbf
 ```
 
-### 6.3 SD 카드 / USB 원클릭 자동 배포 (`misterfpga_to_sd.sh`)
+### 8.4 SD 카드 / USB 원클릭 자동 배포 (`misterfpga_to_sd.sh`)
 ```bash
 # 마운트된 드라이브 자동 감지 및 rsync 동기화
 ./misterfpga_to_sd.sh

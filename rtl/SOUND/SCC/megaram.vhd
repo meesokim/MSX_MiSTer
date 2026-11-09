@@ -56,7 +56,7 @@ entity megaram is
         ramdbi  : in    std_logic_vector( 7 downto 0);
         ramdbo  : out   std_logic_vector( 7 downto 0);
 
-        mapsel  : in    std_logic_vector( 1 downto 0);  -- "-0":SCC+, "01":ASC8K, "11":ASC16K
+        mapsel  : in    std_logic_vector( 2 downto 0);  -- "000":SCC+, "001":ASC8K, "010":KONAMI4, "011":ASC16K, "100":PLAIN
 
         wavl    : out   std_logic_vector(14 downto 0);
         wavr    : out   std_logic_vector(14 downto 0)
@@ -127,17 +127,17 @@ begin
     -- 2048 kB bank indexing $00~$FF = SCC+
     -- 2048 kB bank indexing $00~$7F = ASC16K
     -- 1024 kB bank indexing $00~$7F = ASC8K
-    RamAdr(20)          <=  '0'         when( mapsel = "01" )else
-                            SccBankL    when( adr(14) = '1' and mapsel = "11" )else
-                            SccBankM    when( adr(14) = '0' and mapsel = "11" )else
+    -- Plain ROM: unbanked linear 64KB max
+    RamAdr(20)          <=  '0'         when( mapsel = "001" or mapsel = "100" )else
+                            SccBankL    when( adr(14) = '1' and mapsel = "011" )else
+                            SccBankM    when( adr(14) = '0' and mapsel = "011" )else
                             SccBank0(7) when( adr(14 downto 13) = "10" )else
                             SccBank1(7) when( adr(14 downto 13) = "11" )else
                             SccBank2(7) when( adr(14 downto 13) = "00" )else
                             SccBank3(7);
 
     -- RAM address (MSB is fixed to '0' in 6000-7FFFh)
-    RamAdr(19)          <=  -- SccModeA(6) when( adr(14 downto 13) /= "11" and mapsel(0) = '0' )else
-                            -- '0'         when( mapsel(0) = '0' )else
+    RamAdr(19)          <=  '0'         when( mapsel = "100" )else
                             SccBank0(6) when( adr(14 downto 13) = "10" )else
                             SccBank1(6) when( adr(14 downto 13) = "11" )else
                             SccBank2(6) when( adr(14 downto 13) = "00" )else
@@ -149,7 +149,7 @@ begin
                             SccBank3(5 downto 0) & adr(12 downto 0);
 
     -- Mapped I/O port access on 9800-98FFh / B800-B8FFh ... Wave memory
-    WavReq  <= (req or WavCpy) when SccSel(1) = '1' else '0';
+    WavReq  <= (req or WavCpy) when (SccSel(1) = '1' and mapsel = "000") else '0';
 
     -- exchange B8A0-B8BF <> 9880-989F (wave_ch.E) / B8C0-B8DF <> 98E0-98FF (mode register)
     WavAdr  <=  "100" & adr(4 downto 0)     when( WavCpy = '1' )else
@@ -159,43 +159,43 @@ begin
     -- SCC data bus control
     RamDbo  <=  dbo;
     dbi     <=  RamDbi  when( SccSel = "01" )else
-                WavDbi  when( SccSel = "10" )else
+                WavDbi  when( SccSel = "10" and mapsel = "000" )else
                 (others => '1');
 
     -- SCC address decoder
     SccSel  <=
-            "10" when   -- memory access (scc_wave)
-                        (adr(8) = '0' and SccModeB(4) = '0' and mapsel(0) = '0' and
+            "10" when   -- memory access (scc_wave, only active in Konami SCC mode)
+                        (adr(8) = '0' and SccModeB(4) = '0' and mapsel = "000" and
                         (DecSccA = '1' or DecSccB = '1')) else
-            "01" when   -- memory access (MEGA-ROM)
-                        -- 4000-7FFFh(R/-, ASC8K/16K)
-                        (adr(15 downto 14) = "01"  and mapsel(0) = '1' and                     wrt = '0') or
-                        -- 8000-BFFFh(R/-, ASC8K/16K)
-                        (adr(15 downto 14) = "10"  and mapsel(0) = '1' and                     wrt = '0') or
+            "01" when   -- memory access (MEGA-ROM / ROM)
+                        -- 4000-7FFFh(R/-, non-SCC: ASC8K/16K, KONAMI4, PLAIN)
+                        (adr(15 downto 14) = "01"  and mapsel /= "000" and                     wrt = '0') or
+                        -- 8000-BFFFh(R/-, non-SCC: ASC8K/16K, KONAMI4, PLAIN)
+                        (adr(15 downto 14) = "10"  and mapsel /= "000" and                     wrt = '0') or
                         -- 4000-5FFFh(R/W, ASC8K/16K)
-                        (adr(15 downto 13) = "010" and mapsel(0) = '1' and SccBank0(7) = '1'            ) or
+                        (adr(15 downto 13) = "010" and (mapsel = "001" or mapsel = "011") and SccBank0(7) = '1') or
                         -- 8000-9FFFh(R/W, ASC8K/16K)
-                        (adr(15 downto 13) = "100" and mapsel(0) = '1' and SccBank2(7) = '1'            ) or
+                        (adr(15 downto 13) = "100" and (mapsel = "001" or mapsel = "011") and SccBank2(7) = '1') or
                         -- A000-BFFFh(R/W, ASC8K/16K)
-                        (adr(15 downto 13) = "101" and mapsel(0) = '1' and SccBank3(7) = '1'            ) or
+                        (adr(15 downto 13) = "101" and (mapsel = "001" or mapsel = "011") and SccBank3(7) = '1') or
                         -- 4000-5FFFh(R/-, SCC)
-                        (adr(15 downto 13) = "010" and SccModeA(6) = '0' and                   wrt = '0') or
+                        (adr(15 downto 13) = "010" and mapsel = "000" and SccModeA(6) = '0' and wrt = '0') or
                         -- 6000-7FFFh(R/-, SCC)
-                        (adr(15 downto 13) = "011" and                                         wrt = '0') or
+                        (adr(15 downto 13) = "011" and mapsel = "000" and                      wrt = '0') or
                         -- 8000-9FFFh(R/-, SCC)
-                        (adr(15 downto 13) = "100" and                       DecSccA = '0' and wrt = '0') or
+                        (adr(15 downto 13) = "100" and mapsel = "000" and DecSccA = '0' and wrt = '0') or
                         -- A000-BFFFh(R/-, SCC)
-                        (adr(15 downto 13) = "101" and SccModeA(6) = '0' and DecSccB = '0' and wrt = '0') or
+                        (adr(15 downto 13) = "101" and mapsel = "000" and SccModeA(6) = '0' and DecSccB = '0' and wrt = '0') or
                         -- 4000-5FFFh(R/W) ESCC-RAM
-                        (adr(15 downto 13) = "010" and SccModeA(4) = '1') or
+                        (adr(15 downto 13) = "010" and mapsel = "000" and SccModeA(4) = '1') or
                         -- 6000-7FFDh(R/W) ESCC-RAM
-                        (adr(15 downto 13) = "011" and SccModeA(4) = '1' and Dec1FFE /= '1') or
+                        (adr(15 downto 13) = "011" and mapsel = "000" and SccModeA(4) = '1' and Dec1FFE /= '1') or
                         -- 4000-7FFFh(R/W) SNATCHER
-                        (adr(15 downto 14) = "01"  and SccModeB(4) = '1') or
+                        (adr(15 downto 14) = "01"  and mapsel = "000" and SccModeB(4) = '1') or
                         -- 8000-9FFFh(R/W) SNATCHER
-                        (adr(15 downto 13) = "100" and SccModeB(4) = '1') or
+                        (adr(15 downto 13) = "100" and mapsel = "000" and SccModeB(4) = '1') or
                         -- A000-BFFDh(R/W) SNATCHER
-                        (adr(15 downto 13) = "101" and SccModeB(4) = '1' and Dec1FFE /= '1')                 else
+                        (adr(15 downto 13) = "101" and mapsel = "000" and SccModeB(4) = '1' and Dec1FFE /= '1')                 else
             "00";       -- MEGA-ROM bank register access
 
     -- Mapped I/O port access on 7FFE-7FFFh / BFFE-BFFFh ... Write protect / SPC mode register
@@ -216,76 +216,83 @@ begin
                 SccBank1    <= X"01";
                 SccBank2    <= X"02";
                 SccBank3    <= X"03";
+                SccBankL    <= '0';
+                SccBankM    <= '0';
                 SccModeA    <= (others => '0');
                 SccModeB    <= (others => '0');
             else
-                if( mapsel(0) = '0' )then
-
-                    -- Mapped I/O port access on 5000-57FFh ... Bank register write
-                    if (req = '1' and SccSel = "00" and wrt = '1' and adr(15 downto 11) = "01010" and
-                            SccModeA(6) = '0' and SccModeA(4) = '0' and SccModeB(4) = '0') then
-                        SccBank0 <= dbo;
-                    end if;
-                    -- Mapped I/O port access on 7000-77FFh ... Bank register write
-                    if (req = '1' and SccSel = "00" and wrt = '1' and adr(15 downto 11) = "01110" and
-                            SccModeA(6) = '0' and SccModeA(4) = '0' and SccModeB(4) = '0') then
-                        SccBank1 <= dbo;
-                    end if;
-                    -- Mapped I/O port access on 9000-97FFh ... Bank register write
-                    if (req = '1' and SccSel = "00" and wrt = '1' and adr(15 downto 11) = "10010" and
-                            SccModeB(4) = '0') then
-                        SccBank2 <= dbo;
-                    end if;
-                    -- Mapped I/O port access on B000-B7FFh ... Bank register write
-                    if (req = '1' and SccSel = "00" and wrt = '1' and adr(15 downto 11) = "10110" and
-                            SccModeA(6) = '0' and SccModeA(4) = '0' and SccModeB(4) = '0') then
-                        SccBank3 <= dbo;
-                    end if;
-                    -- Mapped I/O port access on 7FFE-7FFFh ... Register write
-                    if (req = '1' and SccSel = "00" and wrt = '1' and adr(15 downto 13) = "011" and
-                            Dec1FFE = '1' and SccModeB(5 downto 4) = "00") then
-                        SccModeA <= dbo;
-                    end if;
-                    -- Mapped I/O port access on BFFE-BFFFh ... Register write
-                    if (req = '1' and SccSel = "00" and wrt = '1' and adr(15 downto 13) = "101" and
-                            Dec1FFE = '1' and SccModeA(6) = '0' and SccModeA(4) = '0') then
-                        SccModeB <= dbo;
-                    end if;
-
-                else
-
-                    -- Mapped I/O port access on 6000-6FFFh ... Bank register write
-                    if (req = '1' and SccSel = "00" and wrt = '1' and adr(15 downto 12) = "0110") then
-                        -- ASC8K / 6000-67FFh
-                        if (mapsel(1) = '0' and adr(11) = '0') then
+                case mapsel is
+                    when "000" =>
+                        -- Konami SCC+: 5000-57FFh, 7000-77FFh, 9000-97FFh, B000-B7FFh
+                        if (req = '1' and SccSel = "00" and wrt = '1' and adr(15 downto 11) = "01010" and
+                                SccModeA(6) = '0' and SccModeA(4) = '0' and SccModeB(4) = '0') then
                             SccBank0 <= dbo;
-                        -- ASC8K / 6800-6FFFh
-                        elsif (mapsel(1) = '0' and adr(11) = '1') then
+                        end if;
+                        if (req = '1' and SccSel = "00" and wrt = '1' and adr(15 downto 11) = "01110" and
+                                SccModeA(6) = '0' and SccModeA(4) = '0' and SccModeB(4) = '0') then
                             SccBank1 <= dbo;
-                        -- ASC16K / 6000-67FFh
-                        elsif (adr(11) = '0') then
-                            SccBankL <= dbo(6);
-                            SccBank0 <= dbo(7) & dbo(5 downto 0) & '0';
-                            SccBank1 <= dbo(7) & dbo(5 downto 0) & '1';
                         end if;
-                    end if;
-
-                    -- Mapped I/O port access on 7000-7FFFh ... Bank register write
-                    if (req = '1' and SccSel = "00" and wrt = '1' and adr(15 downto 12) = "0111") then
-                        -- ASC8K / 7000-77FFh
-                        if (mapsel(1) = '0' and adr(11) = '0') then
+                        if (req = '1' and SccSel = "00" and wrt = '1' and adr(15 downto 11) = "10010" and
+                                SccModeB(4) = '0') then
                             SccBank2 <= dbo;
-                        -- ASC8K / 7800-7FFFh
-                        elsif (mapsel(1) = '0' and adr(11) = '1') then
-                            SccBank3 <= dbo;
-                        -- ASC16K / 7000-77FFh
-                        elsif (adr(11) = '0') then
-                            SccBankM <= dbo(6);
-                            SccBank2 <= dbo(7) & dbo(5 downto 0) & '0';
-                            SccBank3 <= dbo(7) & dbo(5 downto 0) & '1';
                         end if;
-                    end if;
-                end if;
+                        if (req = '1' and SccSel = "00" and wrt = '1' and adr(15 downto 11) = "10110" and
+                                SccModeA(6) = '0' and SccModeA(4) = '0' and SccModeB(4) = '0') then
+                            SccBank3 <= dbo;
+                        end if;
+                        if (req = '1' and SccSel = "00" and wrt = '1' and adr(15 downto 13) = "011" and
+                                Dec1FFE = '1' and SccModeB(5 downto 4) = "00") then
+                            SccModeA <= dbo;
+                        end if;
+                        if (req = '1' and SccSel = "00" and wrt = '1' and adr(15 downto 13) = "101" and
+                                Dec1FFE = '1' and SccModeA(6) = '0' and SccModeA(4) = '0') then
+                            SccModeB <= dbo;
+                        end if;
+
+                    when "010" =>
+                        -- Konami 4 (without SCC):
+                        -- Bank 0 (4000h-5FFFh) is fixed to 0
+                        -- 6000-7FFFh -> Bank 1
+                        if (req = '1' and wrt = '1' and adr(15 downto 13) = "011") then
+                            SccBank1 <= dbo;
+                        end if;
+                        -- 8000-9FFFh -> Bank 2
+                        if (req = '1' and wrt = '1' and adr(15 downto 13) = "100") then
+                            SccBank2 <= dbo;
+                        end if;
+                        -- A000-BFFFh -> Bank 3
+                        if (req = '1' and wrt = '1' and adr(15 downto 13) = "101") then
+                            SccBank3 <= dbo;
+                        end if;
+
+                    when "001" | "011" =>
+                        -- ASCII-8K ("001") / ASCII-16K ("011"):
+                        if (req = '1' and SccSel = "00" and wrt = '1' and adr(15 downto 12) = "0110") then
+                            if (mapsel = "001" and adr(11) = '0') then
+                                SccBank0 <= dbo;
+                            elsif (mapsel = "001" and adr(11) = '1') then
+                                SccBank1 <= dbo;
+                            elsif (adr(11) = '0') then -- ASCII-16K
+                                SccBankL <= dbo(6);
+                                SccBank0 <= dbo(7) & dbo(5 downto 0) & '0';
+                                SccBank1 <= dbo(7) & dbo(5 downto 0) & '1';
+                            end if;
+                        end if;
+                        if (req = '1' and SccSel = "00" and wrt = '1' and adr(15 downto 12) = "0111") then
+                            if (mapsel = "001" and adr(11) = '0') then
+                                SccBank2 <= dbo;
+                            elsif (mapsel = "001" and adr(11) = '1') then
+                                SccBank3 <= dbo;
+                            elsif (adr(11) = '0') then -- ASCII-16K
+                                SccBankM <= dbo(6);
+                                SccBank2 <= dbo(7) & dbo(5 downto 0) & '0';
+                                SccBank3 <= dbo(7) & dbo(5 downto 0) & '1';
+                            end if;
+                        end if;
+
+                    when others => -- "100" Plain ROM (unbanked, no register writes)
+                        null;
+                end case;
             end if;
         end if;
     end process;
@@ -310,7 +317,7 @@ begin
     ----------------------------------------------------------------
     -- Wave output (L / R)
     ----------------------------------------------------------------
-    wavl <= SccAmp;
-    wavr <= SccAmp;
+    wavl <= SccAmp when( mapsel = "000" )else (others => '0');
+    wavr <= SccAmp when( mapsel = "000" )else (others => '0');
 
 end rtl;

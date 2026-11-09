@@ -85,8 +85,9 @@ pll pll
 	.locked(locked)
 );
 
+wire zmx_core_reset;
 wire cold_reset = RESET | status[0] | ~initReset_n;
-wire reset = cold_reset | buttons[1] | status[10] | (status[14] && img_mounted);
+wire reset = cold_reset | buttons[1] | status[10] | (status[14] && img_mounted) | zmx_core_reset;
 
 reg initReset_n = 0;
 always @(posedge clk_sys) begin
@@ -161,8 +162,19 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 
 	.EXT_BUS(ext_bus),
 
+	.ioctl_download(ioctl_download),
+	.ioctl_index(ioctl_index),
+	.ioctl_wr(ioctl_wr),
+	.ioctl_addr(ioctl_addr),
+	.ioctl_dout(ioctl_dout),
 	.ioctl_wait(0)
 );
+
+wire        ioctl_download;
+wire [15:0] ioctl_index;
+wire        ioctl_wr;
+wire [26:0] ioctl_addr;
+wire  [7:0] ioctl_dout;
 
 wire [13:0] audioOPLL;
 wire  [9:0] audioPSG;
@@ -328,10 +340,22 @@ emsx_top emsx
 	.pZmxSltWDat(zmx_slt_wdata),
 	.pZmxSltRDat(zmx_slt_rdata),
 	.pZmxSltRDatEn(zmx_slt_rdata_en),
-	.pZmxIoRDat(zmx_slt_rdata_io)
+	.pZmxIoRDat(zmx_slt_rdata_io),
+
+	// ROM Loader interface to SDRAM
+	.pRomReq(rom_req),
+	.pRomWr(rom_wr),
+	.pRomAck(zmx_rom_ack),
+	.pRomSlot(rom_slot),
+	.pRomAddr(rom_addr),
+	.pRomData(rom_data),
+	.pRomMap1(rom_map1),
+	.pRomMap2(rom_map2),
+	.pRomActive1(rom_active1),
+	.pRomActive2(rom_active2)
 );
 
-// ZMX Bridge
+// ZMX Bridge & ROM Loader signals
 wire        zmx_wait_n;
 wire        zmx_slt_cs;
 wire        zmx_slt_merq_n;
@@ -347,10 +371,45 @@ wire  [7:0] zmx_slt_rdata;
 wire        zmx_slt_rdata_en;
 wire        zmx_slt_rdata_io;
 
+wire        zmx_rom_req;
+wire        zmx_rom_wr;
+wire        zmx_rom_ack;
+wire        zmx_rom_slot;
+wire [20:0] zmx_rom_addr;
+wire  [7:0] zmx_rom_data;
+wire  [2:0] zmx_rom_map1;
+wire  [2:0] zmx_rom_map2;
+wire        zmx_rom_active1;
+wire        zmx_rom_active2;
+
+// OSD ioctl download support
+reg         ioctl_active1 = 0;
+reg         ioctl_active2 = 0;
+always @(posedge clk_sys) begin
+	if (cold_reset) begin
+		ioctl_active1 <= 0;
+		ioctl_active2 <= 0;
+	end else if (ioctl_download) begin
+		if (ioctl_index == 1) ioctl_active1 <= 1;
+		if (ioctl_index == 2) ioctl_active2 <= 1;
+	end
+end
+
+wire        rom_req     = ioctl_download | zmx_rom_req;
+wire        rom_wr      = ioctl_download ? ioctl_wr : zmx_rom_wr;
+wire        rom_slot    = ioctl_download ? (ioctl_index == 2) : zmx_rom_slot;
+wire [20:0] rom_addr    = ioctl_download ? ioctl_addr[20:0] : zmx_rom_addr;
+wire  [7:0] rom_data    = ioctl_download ? ioctl_dout : zmx_rom_data;
+wire  [2:0] rom_map1    = zmx_rom_map1;
+wire  [2:0] rom_map2    = zmx_rom_map2;
+wire        rom_active1 = zmx_rom_active1 | ioctl_active1;
+wire        rom_active2 = zmx_rom_active2 | ioctl_active2;
+
 zmx_bridge zmx_bridge
 (
 	.clk_sys(clk_sys),
 	.reset(reset),
+	.cold_reset(cold_reset),
 	.EXT_BUS(ext_bus),
 	.enable(|status[19:18]),
 	.slot_sel(status[19]),
@@ -367,7 +426,19 @@ zmx_bridge zmx_bridge
 	.slt_rdata(zmx_slt_rdata),
 	.slt_rdata_en(zmx_slt_rdata_en),
 	.slt_rdata_io(zmx_slt_rdata_io),
-	.cpu_wait_n(zmx_wait_n)
+	.cpu_wait_n(zmx_wait_n),
+
+	.rom_req(zmx_rom_req),
+	.rom_wr(zmx_rom_wr),
+	.rom_ack(zmx_rom_ack),
+	.rom_slot(zmx_rom_slot),
+	.rom_addr(zmx_rom_addr),
+	.rom_data(zmx_rom_data),
+	.rom_map1(zmx_rom_map1),
+	.rom_map2(zmx_rom_map2),
+	.rom_active1(zmx_rom_active1),
+	.rom_active2(zmx_rom_active2),
+	.core_reset(zmx_core_reset)
 );
 
 altddio_out

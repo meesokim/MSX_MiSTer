@@ -120,7 +120,19 @@ entity emsx_top is
         pZmxSltWDat     : out   std_logic_vector(  7 downto 0 );
         pZmxSltRDat     : in    std_logic_vector(  7 downto 0 ) := (others => '1');
         pZmxSltRDatEn   : in    std_logic := '0';
-        pZmxIoRDat      : in    std_logic := '0'
+        pZmxIoRDat      : in    std_logic := '0';
+
+        -- ROM Loader / Writer interface
+        pRomReq         : in    std_logic := '0';
+        pRomWr          : in    std_logic := '0';
+        pRomAck         : out   std_logic;
+        pRomSlot        : in    std_logic := '0'; -- 0 = Slot 1, 1 = Slot 2
+        pRomAddr        : in    std_logic_vector( 20 downto 0 ) := (others => '0');
+        pRomData        : in    std_logic_vector(  7 downto 0 ) := (others => '0');
+        pRomMap1        : in    std_logic_vector(  2 downto 0 ) := (others => '0');
+        pRomMap2        : in    std_logic_vector(  2 downto 0 ) := (others => '0');
+        pRomActive1     : in    std_logic := '0';
+        pRomActive2     : in    std_logic := '0'
     );
 end emsx_top;
 
@@ -372,7 +384,8 @@ architecture RTL of emsx_top is
     signal  Scc2Adr         : std_logic_vector( 20 downto 0 );
     signal  Scc2AmpL        : std_logic_vector( 14 downto 0 );
 
-    signal  Scc1Type        : std_logic_vector(  1 downto 0 );
+    signal  Scc1Mapsel      : std_logic_vector(  2 downto 0 );
+    signal  Scc2Mapsel      : std_logic_vector(  2 downto 0 );
 
     -- Opll signals
     signal  OpllReq         : std_logic;
@@ -1017,8 +1030,8 @@ begin
                     dbi when( pSltIorq_n = '0' and BusDir    = '1'  )else
                     dbi when( pSltMerq_n = '0' and PriSltNum = "00" )else
                     dbi when( pSltMerq_n = '0' and PriSltNum = "11" )else
-                    dbi when( pSltMerq_n = '0' and PriSltNum = "01" and Scc1Type /= "00" )else
-                    dbi when( pSltMerq_n = '0' and PriSltNum = "10" and Slot2Mode  /= "00" )else
+                    dbi when( pSltMerq_n = '0' and PriSltNum = "01" and (Slot1Mode = '1' or pRomActive1 = '1') )else
+                    dbi when( pSltMerq_n = '0' and PriSltNum = "10" and (Slot2Mode  /= "00" or pRomActive2 = '1') )else
                     (others => '1');
 
     ----------------------------------------------------------------
@@ -1420,10 +1433,10 @@ begin
     rom_free    <=  mem when( (w_prislt_dec(0) and w_expslt0_dec(3) and Slot0Mode and  w_page_dec(1)) = '1'                           )else     -- 0-3 (4000-7FFFh)    16 kB  FREE16KB.ROM / MSXTROPT.ROM
                     '0';
     -- Slot1
-    iSltScc1    <=  mem when( (w_prislt_dec(1) and (w_page_dec(1) or w_page_dec(2))) = '1' and Scc1Type /= "00"                       )else
+    iSltScc1    <=  mem when( (w_prislt_dec(1) and (w_page_dec(1) or w_page_dec(2))) = '1' and (Slot1Mode = '1' or pRomActive1 = '1') )else
                     '0';
     -- Slot2
-    iSltScc2    <=  mem when( (w_prislt_dec(2) and (w_page_dec(1) or w_page_dec(2))) = '1' and Slot2Mode /= "00"                      )else
+    iSltScc2    <=  mem when( (w_prislt_dec(2) and (w_page_dec(1) or w_page_dec(2))) = '1' and (Slot2Mode /= "00" or pRomActive2 = '1') )else
                     '0';
     -- Slot3-X
     iSltMap     <=  mem when( (w_prislt_dec(3) and w_expslt3_dec(0)) = '1' and adr /= X"FFFF"                                         )else     -- 3-0 (0000-FFFFh)  4096 kB  Internal Mapper
@@ -1540,14 +1553,17 @@ begin
     -- VRAM     : VRAM                  700000-7FFFFF (1024 kB)
     -- I/O      : Kanji-data            640000-67FFFF ( 256 kB)
 
-    CpuAdr(22 downto 20) <= "0" & MapAdr(21 downto 20)  when( iSltMap  = '1' and FullRAM = '1' )else    -- 0xxxxx => 4096 kB RAM
+    CpuAdr(22 downto 20) <= "101"                       when( pRomReq = '1' and pRomSlot = '0' )else
+                            "10" & pRomAddr(20)         when( pRomReq = '1' and pRomSlot = '1' )else
+                            "0" & MapAdr(21 downto 20)  when( iSltMap  = '1' and FullRAM = '1' )else    -- 0xxxxx => 4096 kB RAM
                             "00" & MapAdr(20)           when( iSltMap  = '1' )else                      -- 0xxxxx => 2048 kB RAM
                             "10" & Scc2Adr(20)          when( iSltScc2 = '1' )else                      -- 4xxxxx => 2048 kB ESE-SCC2
                             "101"                       when( iSltScc1 = '1' )else                      -- 5xxxxx => 1024 kB ESE-SCC1
                             "110";                                                                      -- 6xxxxx => 1024 kB ESE-RAM
 --                          "111";                                                                      -- 7xxxxx => 1024 kB Video RAM
 
-    CpuAdr(19 downto 0)  <= MapAdr (19 downto  0)           when( iSltMap  = '1' )else      -- 000000-3FFFFF (4096 kB)  Slot3-0
+    CpuAdr(19 downto 0)  <= pRomAddr(19 downto  0)           when( pRomReq = '1' )else
+                            MapAdr (19 downto  0)           when( iSltMap  = '1' )else      -- 000000-3FFFFF (4096 kB)  Slot3-0
                             Scc2Adr(19 downto  0)           when( iSltScc2 = '1' )else      -- 400000-5FFFFF (2048 kB)  Slot2
                             Scc1Adr(19 downto  0)           when( iSltScc1 = '1' )else      -- 500000-5FFFFF (1024 kB)  Slot1
                             "0"      & ErmAdr(18 downto  0) when( iSltErm  = '1' )else      -- 600000-67FFFF ( 512 kB)  Slot3-2
@@ -1571,7 +1587,8 @@ begin
     --   SdrSta = "110" => read vdp
     --   SdrSta = "111" => write vdp
     ----------------------------------------------------------------
-    w_wrt_req   <=  (RamReq and (
+    w_wrt_req   <=  (pRomReq and pRomWr) or
+                    (RamReq and (
                         (Scc1Wrt and iSltScc1 ) or
                         (Scc2Wrt and iSltScc2 ) or
                         (ErmWrt  and iSltErm  ) or
@@ -1687,9 +1704,9 @@ begin
                         SdrAdr(8 downto 0) <= "110" & "000" & ClrAdr(15 downto 13);     -- clear ERAM (128 kB)        => start adr 600000h
                     elsif( RstSeq(4 downto 2) = "100" )then
                         SdrAdr(8 downto 0) <= "000" & "000" & ClrAdr(15 downto 13);     -- clear MainRAM (128 kB)     => start adr 000000h
-                    elsif( RstSeq(4 downto 1) = "1010" )then
+                    elsif( RstSeq(4 downto 1) = "1010" and pRomActive2 = '0' )then
                         SdrAdr(8 downto 0) <= "100" & "000" & ClrAdr(15 downto 13);     -- clear ESE-SCC2             => start adr 400000h
-                    elsif( RstSeq(4 downto 1) = "1011" )then
+                    elsif( RstSeq(4 downto 1) = "1011" and pRomActive1 = '0' )then
                         SdrAdr(8 downto 0) <= "101" & "000" & ClrAdr(15 downto 13);     -- clear ESE-SCC1             => start adr 500000h
                     elsif( VideoDLClk = '0' )then
                         SdrAdr(8 downto 0) <= CpuAdr(22 downto 14);
@@ -1704,13 +1721,16 @@ begin
         end if;
     end process;
 
-    process( ff_sdr_seq, SdrSta, RstSeq, VideoDLClk, dbo, VrmDbo )
+    process( ff_sdr_seq, SdrSta, RstSeq, VideoDLClk, dbo, VrmDbo, pRomReq, pRomData )
     begin
         pMemDatEn <= '0';
         pMemDatOut <= (others => '0');
         if( ff_sdr_seq = "010" and SdrSta(2) = '1' and SdrSta(0) = '1' )then
              if( RstSeq(4 downto 3) /= "11" )then
                  pMemDatEn <= '1';
+             elsif( pRomReq = '1' )then
+                 pMemDatEn <= '1';
+                 pMemDatOut <= pRomData;
              elsif( VideoDLClk = '0' )then
                  pMemDatEn <= '1';
                  pMemDatOut <= dbo;      -- "101"(cpu write)
@@ -1720,6 +1740,8 @@ begin
              end if;
         end if;
     end process;
+
+    pRomAck <= '1' when (ff_sdr_seq = "010" and VideoDLClk = '0' and pRomReq = '1' and pRomWr = '1') else '0';
 
     -- Clear address for DRAM initialization
     process( memclk )
@@ -1853,7 +1875,7 @@ begin
 			CLK         => clk21m,
 			CEN_p       => trueCen,
 			CEN_n       => trueCen_n,
-			WAIT_n      => pSltWait_n and pZmxWait_n,
+			WAIT_n      => pSltWait_n and pZmxWait_n and not pRomReq,
 			INT_n       => pSltInt_n,
 			NMI_n       => '1',
 			BUSRQ_n     => '1',
@@ -2045,13 +2067,14 @@ begin
 			ramadr => Scc1Adr, 
 			ramdbi => RamDbi, 
 			ramdbo => open, 
-			mapsel => Scc1Type, 
+			mapsel => Scc1Mapsel, 
 			wavl   => Scc1AmpL, 
 			wavr   => open
 	  );
 
-    Scc1Type <= "00"    when( Slot1Mode = '0' )else
-                "10";
+    Scc1Mapsel <= pRomMap1 when( pRomActive1 = '1' )else
+                  "000"    when( Slot1Mode = '1' )else
+                  "100";   -- Plain ROM default
 
     U31_2 : work.megaram
 	  port map (
@@ -2069,10 +2092,16 @@ begin
 			ramadr => Scc2Adr,
 			ramdbi => RamDbi,
 			ramdbo => open,
-			mapsel => Slot2Mode,
+			mapsel => Scc2Mapsel,
 			wavl   => Scc2AmpL,
 			wavr   => open
 	  );
+
+    Scc2Mapsel <= pRomMap2 when( pRomActive2 = '1' )else
+                  "000"    when( Slot2Mode = "01" )else
+                  "001"    when( Slot2Mode = "10" )else
+                  "011"    when( Slot2Mode = "11" )else
+                  "100";
 
     U32 : work.eseopll
 	  port map (

@@ -1,6 +1,10 @@
 //============================================================================
 //  ZMX Bridge for MiSTer MSX Core
 //  Connects MSX Slot 2 / IO Bus to HPS via MiSTer EXT_BUS (SPI)
+//  Supports:
+//   - Launcher I/O / Memory cycles via SPI
+//   - Hardware ROM Delivery: Streams ROM data into cartridge SDRAM space
+//   - Hardware Mapper Handoff: MSX_MiSTer runs the game ROM directly in hardware
 //============================================================================
 
 `timescale 1ns / 1ps
@@ -9,6 +13,7 @@ module zmx_bridge
 (
 	input             clk_sys,
 	input             reset,
+	input             cold_reset,
 
 	// MiSTer EXT_BUS interface
 	inout      [35:0] EXT_BUS,
@@ -31,13 +36,29 @@ module zmx_bridge
 	output reg  [7:0] slt_rdata,       // 8-bit read data
 	output reg        slt_rdata_en,    // 1 = read data valid
 	output reg        slt_rdata_io,    // 1 = read data is an I/O response (not slot memory)
-	output            cpu_wait_n       // CPU Wait signal (Active Low)
+	output            cpu_wait_n,      // CPU Wait signal (Active Low)
+
+	// ROM Loader interface to emsx_top
+	output reg        rom_req = 0,
+	output reg        rom_wr = 0,
+	input             rom_ack,
+	output reg        rom_slot = 0,
+	output reg [20:0] rom_addr = 0,
+	output reg  [7:0] rom_data = 0,
+	output reg  [2:0] rom_map1 = 0,
+	output reg  [2:0] rom_map2 = 0,
+	output reg        rom_active1 = 0,
+	output reg        rom_active2 = 0,
+	output reg        core_reset = 0
 );
 
-// SPI commands (matching Main_MiSTer support/msx)
-localparam CMD_ZMX_POLL = 8'h68;
-localparam CMD_ZMX_ADDR = 8'h69;
-localparam CMD_ZMX_RESP = 8'h6A;
+// SPI commands (matching Main_MiSTer / zmxdrive)
+localparam CMD_ZMX_POLL      = 8'h68;
+localparam CMD_ZMX_ADDR      = 8'h69;
+localparam CMD_ZMX_RESP      = 8'h6A;
+localparam CMD_ZMX_ROM_START = 8'h70;
+localparam CMD_ZMX_ROM_DATA  = 8'h71;
+localparam CMD_ZMX_ROM_END   = 8'h72;
 
 // Commands matching zmxbus.h
 localparam RD_SLTSL1 = 8'h00;
@@ -74,18 +95,22 @@ typedef enum logic [1:0] {
 state_t state = S_IDLE;
 
 // SPI communication handler registers
-reg [7:0] spi_cmd  = 8'h00;
-reg [3:0] byte_cnt = 0;
+reg [7:0]  spi_cmd     = 8'h00;
+reg [15:0] byte_cnt    = 0;
 reg [23:0] timeout_cnt = 0;
-reg [2:0]  hold_cnt = 0;
+reg [2:0]  hold_cnt    = 0;
 
-// T80pa samples WAIT_n on the T2 falling phase, which is the same edge that
-// drops WR_n. Waiting only after RD/WR is already low misses that sample
-// (writes always, and reads too when the CPU is at 10.74 MHz). A real slot
-// memory cycle is MREQ with RFSH high; assert WAIT for that whole cycle.
-// External I/O (not an internal device, not interrupt acknowledge) is the
-// same kind of cycle and is reported as RD_IO / WR_IO.
-wire slot_mem = enable && !reset && slt_cs && !slt_merq_n && (!slt_rd_n || !slt_wr_n);
+// Reset timer for launching the game cleanly
+reg [19:0] reset_timer = 0;
+
+// Dual-byte write sequencer for CMD_ZMX_ROM_DATA
+reg [15:0] rom_word_buf = 0;
+reg [1:0]  data_seq     = 0;
+
+wire active_slot_rom = slot_sel ? rom_active2 : rom_active1;
+
+// When a game ROM is active, do NOT intercept memory cycles -- MSX hardware runs it directly!
+wire slot_mem = enable && !active_slot_rom && !reset && slt_cs && !slt_merq_n && (!slt_rd_n || !slt_wr_n);
 wire slot_io  = enable && !reset && slt_m1_n && !slt_iorq_n && slt_merq_n && !slt_busdir && (!slt_rd_n || !slt_wr_n);
 wire is_read  = (req_cmd == RD_SLTSL1) || (req_cmd == RD_SLTSL2) || (req_cmd == RD_IO);
 
@@ -111,6 +136,18 @@ always @(posedge clk_sys or posedge reset) begin
 		ext_dout     <= 16'h0000;
 		spi_cmd      <= 8'h00;
 		byte_cnt     <= 0;
+
+		rom_req      <= 0;
+		rom_wr       <= 0;
+		data_seq     <= 0;
+		if (cold_reset) begin
+			rom_active1  <= 0;
+			rom_active2  <= 0;
+			rom_map1     <= 0;
+			rom_map2     <= 0;
+		end
+		core_reset   <= 0;
+		reset_timer  <= 0;
 	end else if (!enable) begin
 		state        <= S_IDLE;
 		req_pending  <= 0;
@@ -123,7 +160,48 @@ always @(posedge clk_sys or posedge reset) begin
 		ext_dout     <= 16'h0000;
 		spi_cmd      <= 8'h00;
 		byte_cnt     <= 0;
+
+		rom_req      <= 0;
+		rom_wr       <= 0;
+		rom_active1  <= 0;
+		rom_active2  <= 0;
+		core_reset   <= 0;
+		reset_timer  <= 0;
+		data_seq     <= 0;
 	end else begin
+		// Core reset timer
+		if (reset_timer != 0) begin
+			reset_timer <= reset_timer - 1'd1;
+			core_reset  <= 1'b1;
+		end else begin
+			core_reset  <= 1'b0;
+		end
+
+		// ROM data write sequencer (writes 2 bytes per 16-bit word)
+		case (data_seq)
+			2'd1: begin
+				rom_data <= rom_word_buf[7:0];
+				rom_wr   <= 1'b1;
+				if (rom_ack) begin
+					rom_addr <= rom_addr + 1'd1;
+					rom_wr   <= 1'b0;
+					data_seq <= 2'd2;
+				end
+			end
+			2'd2: begin
+				rom_data <= rom_word_buf[15:8];
+				rom_wr   <= 1'b1;
+				if (rom_ack) begin
+					rom_addr <= rom_addr + 1'd1;
+					rom_wr   <= 1'b0;
+					data_seq <= 2'd0;
+				end
+			end
+			default: begin
+				rom_wr <= 1'b0;
+			end
+		endcase
+
 		// --- SPI EXT_BUS handling ---
 		if (!io_enable) begin
 			ext_active <= 0;
@@ -146,6 +224,21 @@ always @(posedge clk_sys or posedge reset) begin
 					CMD_ZMX_RESP: begin
 						ext_active <= 0;
 					end
+					CMD_ZMX_ROM_START: begin
+						ext_active <= 0;
+						rom_req    <= 1'b1; // Halt CPU, engage SDRAM loader
+						rom_addr   <= 21'd0;
+					end
+					CMD_ZMX_ROM_DATA: begin
+						ext_active <= 0;
+					end
+					CMD_ZMX_ROM_END: begin
+						ext_active <= 0;
+						rom_req    <= 1'b0; // Release loader
+						if (!rom_slot) rom_active1 <= 1'b1;
+						else           rom_active2 <= 1'b1;
+						reset_timer <= 20'd500000; // Trigger ~23ms clean reset to boot game!
+					end
 					default: begin
 						ext_active <= 0;
 					end
@@ -163,35 +256,47 @@ always @(posedge clk_sys or posedge reset) begin
 					// Legacy mode: HPS sends back read data: io_din[7:0]
 					slt_rdata   <= io_din[7:0];
 					req_pending <= 0; // Handshake: clear pending -> releases CPU WAIT
-				end
-			end else if (byte_cnt == 2) begin
-				if (spi_cmd == CMD_ZMX_POLL) begin
-					// Word 2: HPS is reading req_addr! Keep req_addr valid on bus!
-					ext_active <= 1;
-					ext_dout   <= req_addr;
-				end else if (spi_cmd == CMD_ZMX_ADDR) begin
-					// Legacy mode - Word 2: HPS reads req_wdata
-					ext_active <= 1;
-					ext_dout   <= {8'h00, req_wdata};
-				end
-			end else if (byte_cnt == 3) begin
-				if (spi_cmd == CMD_ZMX_POLL) begin
-					if (is_read) begin
-						// Word 3: Single-session read complete! HPS sent rdata in io_din[7:0]
-						slt_rdata   <= io_din[7:0];
-						req_pending <= 0; // Releases CPU WAIT immediately!
-						ext_active  <= 0;
+				end else if (spi_cmd == CMD_ZMX_ROM_START) begin
+					// Word 1: [7:0] = slot (0=Slot 1, 1=Slot 2), [10:8] = mapper_type
+					rom_slot <= io_din[0];
+					if (!io_din[0]) begin
+						rom_map1    <= io_din[10:8];
+						rom_active1 <= 0;
 					end else begin
-						// Word 3: HPS is reading req_wdata! Keep wdata valid on bus!
-						ext_active <= 1;
-						ext_dout   <= {8'h00, req_wdata};
+						rom_map2    <= io_din[10:8];
+						rom_active2 <= 0;
 					end
+				end else if (spi_cmd == CMD_ZMX_ROM_DATA) begin
+					// Word 1+: 16-bit ROM data word
+					rom_word_buf <= io_din;
+					data_seq     <= 2'd1;
 				end
-			end else if (byte_cnt == 4) begin
-				if (spi_cmd == CMD_ZMX_POLL && !is_read) begin
-					// Word 4: Single-session write complete! HPS ack received
-					req_pending <= 0; // Releases CPU WAIT!
-					ext_active  <= 0;
+			end else begin
+				// Subsequent words (byte_cnt >= 2)
+				if (spi_cmd == CMD_ZMX_ROM_DATA) begin
+					rom_word_buf <= io_din;
+					data_seq     <= 2'd1;
+				end else if (spi_cmd == CMD_ZMX_POLL) begin
+					if (byte_cnt == 2) begin
+						// Word 2: HPS is reading req_addr! Keep req_addr valid on bus!
+						ext_active <= 1;
+						ext_dout   <= req_addr;
+					end else if (byte_cnt == 3) begin
+						if (is_read) begin
+							// Word 3: Single-session read complete! HPS sent rdata in io_din[7:0]
+							slt_rdata   <= io_din[7:0];
+							req_pending <= 0; // Releases CPU WAIT immediately!
+							ext_active  <= 0;
+						end else begin
+							// Word 3: HPS is reading req_wdata! Keep wdata valid on bus!
+							ext_active <= 1;
+							ext_dout   <= {8'h00, req_wdata};
+						end
+					end else if (byte_cnt == 4 && !is_read) begin
+						// Word 4: Single-session write complete! HPS ack received
+						req_pending <= 0; // Releases CPU WAIT!
+						ext_active  <= 0;
+					end
 				end
 			end
 		end
@@ -202,10 +307,6 @@ always @(posedge clk_sys or posedge reset) begin
 				slt_rdata_en <= 0;
 				slt_rdata_io <= 0;
 				hold_cnt     <= 0;
-				// WAIT is already held combinationally on slot_mem / slot_io.
-				// Classify the cycle only once RD or WR is actually low:
-				// memory writes drop WR_n on the T2 wait-sample edge, so they
-				// show up one clock after MREQ while the CPU is stalled.
 				if (slot_mem && !slt_rd_n) begin
 					timeout_cnt <= 0;
 					req_pending <= 1;
@@ -258,9 +359,6 @@ always @(posedge clk_sys or posedge reset) begin
 			end
 
 			S_DONE: begin
-				// T80pa drops M1 RD_n one phase before it samples DI.
-				// Keep the byte driven for a few 21.48 MHz clocks after RD/WR rise
-				// so that sample still sees it, then return to IDLE.
 				if (!slt_rd_n || !slt_wr_n) begin
 					hold_cnt <= 3'd3;
 				end else if (hold_cnt != 0) begin
