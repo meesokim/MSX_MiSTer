@@ -143,7 +143,8 @@ begin
                             SccBank2(6) when( adr(14 downto 13) = "00" )else
                             SccBank3(6);
 
-    RamAdr(18 downto 0) <=  SccBank0(5 downto 0) & adr(12 downto 0) when( adr(14 downto 13) = "10" )else
+    RamAdr(18 downto 0) <=  "000" & adr(15 downto 0)            when( mapsel = "100" )else
+                            SccBank0(5 downto 0) & adr(12 downto 0) when( adr(14 downto 13) = "10" )else
                             SccBank1(5 downto 0) & adr(12 downto 0) when( adr(14 downto 13) = "11" )else
                             SccBank2(5 downto 0) & adr(12 downto 0) when( adr(14 downto 13) = "00" )else
                             SccBank3(5 downto 0) & adr(12 downto 0);
@@ -168,9 +169,11 @@ begin
                         (adr(8) = '0' and SccModeB(4) = '0' and mapsel = "000" and
                         (DecSccA = '1' or DecSccB = '1')) else
             "01" when   -- memory access (MEGA-ROM / ROM)
-                        -- 4000-7FFFh(R/-, non-SCC: ASC8K/16K, KONAMI4, PLAIN)
+                        -- 0000-FFFFh(R/-, PLAIN linear 64KB ROM)
+                        (mapsel = "100" and                                                     wrt = '0') or
+                        -- 4000-7FFFh(R/-, non-SCC: ASC8K/16K, KONAMI4, GENERIC8, PLAIN)
                         (adr(15 downto 14) = "01"  and mapsel /= "000" and                     wrt = '0') or
-                        -- 8000-BFFFh(R/-, non-SCC: ASC8K/16K, KONAMI4, PLAIN)
+                        -- 8000-BFFFh(R/-, non-SCC: ASC8K/16K, KONAMI4, GENERIC8, PLAIN)
                         (adr(15 downto 14) = "10"  and mapsel /= "000" and                     wrt = '0') or
                         -- 4000-5FFFh(R/W, ASC8K/16K)
                         (adr(15 downto 13) = "010" and (mapsel = "001" or mapsel = "011") and SccBank0(7) = '1') or
@@ -265,6 +268,21 @@ begin
                             SccBank3 <= dbo;
                         end if;
 
+                    when "101" =>
+                        -- Generic 8KB Mapper (4000h/6000h/8000h/A000h):
+                        if (req = '1' and wrt = '1' and adr(15 downto 13) = "010") then
+                            SccBank0 <= dbo;
+                        end if;
+                        if (req = '1' and wrt = '1' and adr(15 downto 13) = "011") then
+                            SccBank1 <= dbo;
+                        end if;
+                        if (req = '1' and wrt = '1' and adr(15 downto 13) = "100") then
+                            SccBank2 <= dbo;
+                        end if;
+                        if (req = '1' and wrt = '1' and adr(15 downto 13) = "101") then
+                            SccBank3 <= dbo;
+                        end if;
+
                     when "001" | "011" =>
                         -- ASCII-8K ("001") / ASCII-16K ("011"):
                         if (req = '1' and SccSel = "00" and wrt = '1' and adr(15 downto 12) = "0110") then
@@ -272,7 +290,7 @@ begin
                                 SccBank0 <= dbo;
                             elsif (mapsel = "001" and adr(11) = '1') then
                                 SccBank1 <= dbo;
-                            elsif (adr(11) = '0') then -- ASCII-16K
+                            elsif (adr(11) = '0' or adr(11 downto 0) = X"FFF") then -- ASCII-16K (6000-67FFh or 6FFFh)
                                 SccBankL <= dbo(6);
                                 SccBank0 <= dbo(7) & dbo(5 downto 0) & '0';
                                 SccBank1 <= dbo(7) & dbo(5 downto 0) & '1';
@@ -283,7 +301,7 @@ begin
                                 SccBank2 <= dbo;
                             elsif (mapsel = "001" and adr(11) = '1') then
                                 SccBank3 <= dbo;
-                            elsif (adr(11) = '0') then -- ASCII-16K
+                            elsif (adr(11) = '0' or adr(11 downto 0) = X"FFF") then -- ASCII-16K (7000-77FFh or 7FFFh)
                                 SccBankM <= dbo(6);
                                 SccBank2 <= dbo(7) & dbo(5 downto 0) & '0';
                                 SccBank3 <= dbo(7) & dbo(5 downto 0) & '1';

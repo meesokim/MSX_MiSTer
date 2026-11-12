@@ -86,8 +86,9 @@ pll pll
 );
 
 wire zmx_core_reset;
-wire cold_reset = RESET | status[0] | ~initReset_n;
-wire reset = cold_reset | buttons[1] | status[10] | (status[14] && img_mounted) | zmx_core_reset;
+wire init_reset = RESET | ~initReset_n;
+wire cold_reset = init_reset | status[0] | zmx_core_reset;
+wire reset = cold_reset | buttons[1] | status[10] | (status[14] && img_mounted);
 
 reg initReset_n = 0;
 always @(posedge clk_sys) begin
@@ -167,7 +168,7 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 	.ioctl_wr(ioctl_wr),
 	.ioctl_addr(ioctl_addr),
 	.ioctl_dout(ioctl_dout),
-	.ioctl_wait(0)
+	.ioctl_wait(ioctl_wr_pending)
 );
 
 wire        ioctl_download;
@@ -385,18 +386,30 @@ wire        zmx_rom_active2;
 // OSD ioctl download support
 reg         ioctl_active1 = 0;
 reg         ioctl_active2 = 0;
+reg         ioctl_wr_pending = 0;
 always @(posedge clk_sys) begin
-	if (cold_reset) begin
+	if (init_reset) begin
 		ioctl_active1 <= 0;
 		ioctl_active2 <= 0;
-	end else if (ioctl_download) begin
-		if (ioctl_index == 1) ioctl_active1 <= 1;
-		if (ioctl_index == 2) ioctl_active2 <= 1;
+		ioctl_wr_pending <= 0;
+	end else begin
+		if (!ioctl_download) begin
+			ioctl_wr_pending <= 0;
+		end else begin
+			if (ioctl_index == 1) ioctl_active1 <= 1;
+			if (ioctl_index == 2) ioctl_active2 <= 1;
+			if (ioctl_wr) ioctl_wr_pending <= 1;
+			else if (zmx_rom_ack) ioctl_wr_pending <= 0;
+		end
+		if (zmx_rom_req) begin
+			if (!zmx_rom_slot) ioctl_active1 <= 0;
+			else               ioctl_active2 <= 0;
+		end
 	end
 end
 
 wire        rom_req     = ioctl_download | zmx_rom_req;
-wire        rom_wr      = ioctl_download ? ioctl_wr : zmx_rom_wr;
+wire        rom_wr      = ioctl_download ? (ioctl_wr | ioctl_wr_pending) : zmx_rom_wr;
 wire        rom_slot    = ioctl_download ? (ioctl_index == 2) : zmx_rom_slot;
 wire [20:0] rom_addr    = ioctl_download ? ioctl_addr[20:0] : zmx_rom_addr;
 wire  [7:0] rom_data    = ioctl_download ? ioctl_dout : zmx_rom_data;
@@ -409,7 +422,7 @@ zmx_bridge zmx_bridge
 (
 	.clk_sys(clk_sys),
 	.reset(reset),
-	.cold_reset(cold_reset),
+	.init_reset(init_reset),
 	.EXT_BUS(ext_bus),
 	.enable(|status[19:18]),
 	.slot_sel(status[19]),

@@ -13,7 +13,7 @@ module zmx_bridge
 (
 	input             clk_sys,
 	input             reset,
-	input             cold_reset,
+	input             init_reset,
 
 	// MiSTer EXT_BUS interface
 	inout      [35:0] EXT_BUS,
@@ -53,12 +53,13 @@ module zmx_bridge
 );
 
 // SPI commands (matching Main_MiSTer / zmxdrive)
-localparam CMD_ZMX_POLL      = 8'h68;
-localparam CMD_ZMX_ADDR      = 8'h69;
-localparam CMD_ZMX_RESP      = 8'h6A;
-localparam CMD_ZMX_ROM_START = 8'h70;
-localparam CMD_ZMX_ROM_DATA  = 8'h71;
-localparam CMD_ZMX_ROM_END   = 8'h72;
+localparam CMD_ZMX_POLL        = 8'h68;
+localparam CMD_ZMX_ADDR        = 8'h69;
+localparam CMD_ZMX_RESP        = 8'h6A;
+localparam CMD_ZMX_ROM_START   = 8'h70;
+localparam CMD_ZMX_ROM_DATA    = 8'h71;
+localparam CMD_ZMX_ROM_END     = 8'h72;
+localparam CMD_ZMX_ROM_UNMOUNT = 8'h73;
 
 // Commands matching zmxbus.h
 localparam RD_SLTSL1 = 8'h00;
@@ -103,11 +104,19 @@ reg [2:0]  hold_cnt    = 0;
 // Reset timer for launching the game cleanly
 reg [19:0] reset_timer = 0;
 
-// Dual-byte write sequencer for CMD_ZMX_ROM_DATA
-reg [15:0] rom_word_buf = 0;
-reg [1:0]  data_seq     = 0;
+// 64-word circular FIFO for CMD_ZMX_ROM_DATA streaming
+reg [15:0] rom_fifo[64];
+reg  [5:0] fifo_wptr       = 0;
+reg  [5:0] fifo_rptr       = 0;
+reg  [6:0] fifo_cnt        = 0;
+reg [15:0] cur_word        = 0;
+reg  [1:0] data_seq        = 0;
+reg        rom_end_pending = 0;
 
 wire active_slot_rom = slot_sel ? rom_active2 : rom_active1;
+wire new_rom_word    = io_enable && io_strobe && (byte_cnt >= 1) && (spi_cmd == CMD_ZMX_ROM_DATA);
+wire target_slot     = io_din[7] ? slot_sel : io_din[0];
+wire usr_reset_flag  = reset && !core_reset && !active_slot_rom;
 
 // When a game ROM is active, do NOT intercept memory cycles -- MSX hardware runs it directly!
 wire slot_mem = enable && !active_slot_rom && !reset && slt_cs && !slt_merq_n && (!slt_rd_n || !slt_wr_n);
@@ -119,57 +128,43 @@ assign cpu_wait_n = ~(
 	(state == S_IDLE && (slot_mem || slot_io))
 );
 
-always @(posedge clk_sys or posedge reset) begin
-	if (reset) begin
-		state        <= S_IDLE;
-		req_pending  <= 0;
-		req_cmd      <= 8'h00;
-		req_addr     <= 16'h0000;
-		req_wdata    <= 8'h00;
-		slt_rdata    <= 8'hFF;
-		slt_rdata_en <= 0;
-		slt_rdata_io <= 0;
-		timeout_cnt  <= 0;
-		hold_cnt     <= 0;
+always @(posedge clk_sys) begin
+	if (init_reset || !enable) begin
+		state           <= S_IDLE;
+		req_pending     <= 0;
+		req_cmd         <= 8'h00;
+		req_addr        <= 16'h0000;
+		req_wdata       <= 8'h00;
+		slt_rdata       <= 8'hFF;
+		slt_rdata_en    <= 0;
+		slt_rdata_io    <= 0;
+		timeout_cnt     <= 0;
+		hold_cnt        <= 0;
 
-		ext_active   <= 0;
-		ext_dout     <= 16'h0000;
-		spi_cmd      <= 8'h00;
-		byte_cnt     <= 0;
+		ext_active      <= 0;
+		ext_dout        <= 16'h0000;
+		spi_cmd         <= 8'h00;
+		byte_cnt        <= 0;
 
-		rom_req      <= 0;
-		rom_wr       <= 0;
-		data_seq     <= 0;
-		if (cold_reset) begin
-			rom_active1  <= 0;
-			rom_active2  <= 0;
-			rom_map1     <= 0;
-			rom_map2     <= 0;
-		end
-		core_reset   <= 0;
-		reset_timer  <= 0;
-	end else if (!enable) begin
-		state        <= S_IDLE;
-		req_pending  <= 0;
-		slt_rdata_en <= 0;
-		slt_rdata_io <= 0;
-		timeout_cnt  <= 0;
-		hold_cnt     <= 0;
-
-		ext_active   <= 0;
-		ext_dout     <= 16'h0000;
-		spi_cmd      <= 8'h00;
-		byte_cnt     <= 0;
-
-		rom_req      <= 0;
-		rom_wr       <= 0;
-		rom_active1  <= 0;
-		rom_active2  <= 0;
-		core_reset   <= 0;
-		reset_timer  <= 0;
-		data_seq     <= 0;
+		rom_req         <= 0;
+		rom_wr          <= 0;
+		rom_slot        <= 0;
+		rom_addr        <= 0;
+		rom_data        <= 0;
+		cur_word        <= 0;
+		fifo_wptr       <= 0;
+		fifo_rptr       <= 0;
+		fifo_cnt        <= 0;
+		rom_end_pending <= 0;
+		data_seq        <= 0;
+		rom_active1     <= 0;
+		rom_active2     <= 0;
+		rom_map1        <= 0;
+		rom_map2        <= 0;
+		core_reset      <= 0;
+		reset_timer     <= 0;
 	end else begin
-		// Core reset timer
+		// Core reset timer (persists across reset so full ~23ms cold reset pulse completes)
 		if (reset_timer != 0) begin
 			reset_timer <= reset_timer - 1'd1;
 			core_reset  <= 1'b1;
@@ -177,19 +172,50 @@ always @(posedge clk_sys or posedge reset) begin
 			core_reset  <= 1'b0;
 		end
 
-		// ROM data write sequencer (writes 2 bytes per 16-bit word)
+		// FIFO push on SPI word strobe
+		if (new_rom_word) begin
+			rom_fifo[fifo_wptr] <= io_din;
+			fifo_wptr           <= fifo_wptr + 1'd1;
+		end
+
+		// Sequencer draining FIFO into SDRAM (writes 2 bytes per 16-bit word)
 		case (data_seq)
+			2'd0: begin
+				if (fifo_cnt != 0) begin
+					cur_word  <= rom_fifo[fifo_rptr];
+					fifo_rptr <= fifo_rptr + 1'd1;
+					rom_data  <= rom_fifo[fifo_rptr][7:0];
+					rom_wr    <= 1'b1;
+					data_seq  <= 2'd1;
+					if (new_rom_word) fifo_cnt <= fifo_cnt; // simultaneous push + pop
+					else              fifo_cnt <= fifo_cnt - 1'd1; // pop
+				end else begin
+					rom_wr   <= 1'b0;
+					data_seq <= 2'd0;
+					if (new_rom_word) fifo_cnt <= fifo_cnt + 1'd1; // push
+					if (rom_end_pending) begin
+						rom_end_pending <= 1'b0;
+						rom_req         <= 1'b0;
+						if (!rom_slot) rom_active1 <= 1'b1;
+						else           rom_active2 <= 1'b1;
+						reset_timer     <= 20'd500000; // Trigger ~23ms clean cold reset to boot game
+					end
+				end
+			end
 			2'd1: begin
-				rom_data <= rom_word_buf[7:0];
+				if (new_rom_word) fifo_cnt <= fifo_cnt + 1'd1; // push while writing
+				rom_data <= cur_word[7:0];
 				rom_wr   <= 1'b1;
 				if (rom_ack) begin
 					rom_addr <= rom_addr + 1'd1;
-					rom_wr   <= 1'b0;
+					rom_data <= cur_word[15:8];
+					rom_wr   <= 1'b1;
 					data_seq <= 2'd2;
 				end
 			end
 			2'd2: begin
-				rom_data <= rom_word_buf[15:8];
+				if (new_rom_word) fifo_cnt <= fifo_cnt + 1'd1; // push while writing
+				rom_data <= cur_word[15:8];
 				rom_wr   <= 1'b1;
 				if (rom_ack) begin
 					rom_addr <= rom_addr + 1'd1;
@@ -198,7 +224,9 @@ always @(posedge clk_sys or posedge reset) begin
 				end
 			end
 			default: begin
-				rom_wr <= 1'b0;
+				if (new_rom_word) fifo_cnt <= fifo_cnt + 1'd1;
+				rom_wr   <= 1'b0;
+				data_seq <= 2'd0;
 			end
 		endcase
 
@@ -213,8 +241,8 @@ always @(posedge clk_sys or posedge reset) begin
 				case (io_din[7:0])
 					CMD_ZMX_POLL: begin
 						ext_active <= 1;
-						// First read word returns [15:8] = 0xA5 (magic signature), [7:0] = {req_cmd[6:0], req_pending}
-						ext_dout   <= {8'hA5, req_cmd[6:0], req_pending};
+						// First read word returns [15:8] = 0xA5 (magic signature), [7:0] = {usr_reset_flag, req_cmd[5:0], req_pending}
+						ext_dout   <= {8'hA5, usr_reset_flag, req_cmd[5:0], req_pending};
 					end
 					CMD_ZMX_ADDR: begin
 						ext_active <= 1;
@@ -225,19 +253,46 @@ always @(posedge clk_sys or posedge reset) begin
 						ext_active <= 0;
 					end
 					CMD_ZMX_ROM_START: begin
-						ext_active <= 0;
-						rom_req    <= 1'b1; // Halt CPU, engage SDRAM loader
-						rom_addr   <= 21'd0;
+						ext_active      <= 0;
+						rom_req         <= 1'b1; // Halt CPU, engage SDRAM loader
+						rom_addr        <= 21'd0;
+						rom_wr          <= 1'b0;
+						data_seq        <= 2'd0;
+						fifo_wptr       <= 6'd0;
+						fifo_rptr       <= 6'd0;
+						fifo_cnt        <= 7'd0;
+						rom_end_pending <= 1'b0;
+						req_pending     <= 1'b0;
 					end
 					CMD_ZMX_ROM_DATA: begin
-						ext_active <= 0;
+						ext_active <= 1;
+						ext_dout   <= {8'hA5, 1'b0, fifo_cnt};
 					end
 					CMD_ZMX_ROM_END: begin
 						ext_active <= 0;
-						rom_req    <= 1'b0; // Release loader
-						if (!rom_slot) rom_active1 <= 1'b1;
-						else           rom_active2 <= 1'b1;
-						reset_timer <= 20'd500000; // Trigger ~23ms clean reset to boot game!
+						if (fifo_cnt == 0 && data_seq == 2'd0) begin
+							rom_req <= 1'b0; // Release loader
+							if (!rom_slot) rom_active1 <= 1'b1;
+							else           rom_active2 <= 1'b1;
+							reset_timer <= 20'd500000; // Trigger ~23ms clean cold reset to boot game!
+						end else begin
+							rom_end_pending <= 1'b1;
+						end
+					end
+					CMD_ZMX_ROM_UNMOUNT: begin
+						ext_active      <= 0;
+						rom_req         <= 1'b0;
+						rom_wr          <= 1'b0;
+						data_seq        <= 2'd0;
+						fifo_wptr       <= 6'd0;
+						fifo_rptr       <= 6'd0;
+						fifo_cnt        <= 7'd0;
+						rom_end_pending <= 1'b0;
+						rom_active1     <= 1'b0;
+						rom_active2     <= 1'b0;
+						rom_map1        <= 3'd0;
+						rom_map2        <= 3'd0;
+						reset_timer     <= 20'd500000;
 					end
 					default: begin
 						ext_active <= 0;
@@ -247,7 +302,7 @@ always @(posedge clk_sys or posedge reset) begin
 				if (spi_cmd == CMD_ZMX_POLL) begin
 					// Word 1: HPS is reading status word. Keep status data valid on bus!
 					ext_active <= 1;
-					ext_dout   <= {8'hA5, req_cmd[6:0], req_pending};
+					ext_dout   <= {8'hA5, usr_reset_flag, req_cmd[5:0], req_pending};
 				end else if (spi_cmd == CMD_ZMX_ADDR) begin
 					// Legacy mode - Word 1: HPS reads req_addr
 					ext_active <= 1;
@@ -257,9 +312,9 @@ always @(posedge clk_sys or posedge reset) begin
 					slt_rdata   <= io_din[7:0];
 					req_pending <= 0; // Handshake: clear pending -> releases CPU WAIT
 				end else if (spi_cmd == CMD_ZMX_ROM_START) begin
-					// Word 1: [7:0] = slot (0=Slot 1, 1=Slot 2), [10:8] = mapper_type
-					rom_slot <= io_din[0];
-					if (!io_din[0]) begin
+					// Word 1: [7:0] = slot (0=Slot 1, 1=Slot 2, bit7=auto slot_sel), [10:8] = mapper_type
+					rom_slot <= target_slot;
+					if (!target_slot) begin
 						rom_map1    <= io_din[10:8];
 						rom_active1 <= 0;
 					end else begin
@@ -268,14 +323,14 @@ always @(posedge clk_sys or posedge reset) begin
 					end
 				end else if (spi_cmd == CMD_ZMX_ROM_DATA) begin
 					// Word 1+: 16-bit ROM data word
-					rom_word_buf <= io_din;
-					data_seq     <= 2'd1;
+					ext_active <= 1;
+					ext_dout   <= {8'hA5, 1'b0, fifo_cnt};
 				end
 			end else begin
 				// Subsequent words (byte_cnt >= 2)
 				if (spi_cmd == CMD_ZMX_ROM_DATA) begin
-					rom_word_buf <= io_din;
-					data_seq     <= 2'd1;
+					ext_active <= 1;
+					ext_dout   <= {8'hA5, 1'b0, fifo_cnt};
 				end else if (spi_cmd == CMD_ZMX_POLL) begin
 					if (byte_cnt == 2) begin
 						// Word 2: HPS is reading req_addr! Keep req_addr valid on bus!
@@ -302,7 +357,14 @@ always @(posedge clk_sys or posedge reset) begin
 		end
 
 		// --- MSX Slot Bus Cycle State Machine ---
-		case (state)
+		if (reset) begin
+			state        <= S_IDLE;
+			req_pending  <= 0;
+			slt_rdata_en <= 0;
+			slt_rdata_io <= 0;
+			timeout_cnt  <= 0;
+			hold_cnt     <= 0;
+		end else case (state)
 			S_IDLE: begin
 				slt_rdata_en <= 0;
 				slt_rdata_io <= 0;

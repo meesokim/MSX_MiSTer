@@ -728,7 +728,7 @@ begin
     begin
         if rising_edge(memclk) then
           if( HardRst_cnt = "0011" )then                  -- 200ms from "0001"
-            if( w_10hz = '1' and RstSeq /= "00000" )then
+            if( (w_10hz = '1' or pColdReset = '1') and RstSeq /= "00000" )then
                 RstSeq <= (others => '0');
             end if;
           else
@@ -1433,10 +1433,10 @@ begin
     rom_free    <=  mem when( (w_prislt_dec(0) and w_expslt0_dec(3) and Slot0Mode and  w_page_dec(1)) = '1'                           )else     -- 0-3 (4000-7FFFh)    16 kB  FREE16KB.ROM / MSXTROPT.ROM
                     '0';
     -- Slot1
-    iSltScc1    <=  mem when( (w_prislt_dec(1) and (w_page_dec(1) or w_page_dec(2))) = '1' and (Slot1Mode = '1' or pRomActive1 = '1') )else
+    iSltScc1    <=  mem when( w_prislt_dec(1) = '1' and (w_page_dec(1) = '1' or w_page_dec(2) = '1' or (w_page_dec(0) = '1' and pRomActive1 = '1' and Scc1Mapsel = "100")) and (Slot1Mode = '1' or pRomActive1 = '1') )else
                     '0';
     -- Slot2
-    iSltScc2    <=  mem when( (w_prislt_dec(2) and (w_page_dec(1) or w_page_dec(2))) = '1' and (Slot2Mode /= "00" or pRomActive2 = '1') )else
+    iSltScc2    <=  mem when( w_prislt_dec(2) = '1' and (w_page_dec(1) = '1' or w_page_dec(2) = '1' or (w_page_dec(0) = '1' and pRomActive2 = '1' and Scc2Mapsel = "100")) and (Slot2Mode /= "00" or pRomActive2 = '1') )else
                     '0';
     -- Slot3-X
     iSltMap     <=  mem when( (w_prislt_dec(3) and w_expslt3_dec(0)) = '1' and adr /= X"FFFF"                                         )else     -- 3-0 (0000-FFFFh)  4096 kB  Internal Mapper
@@ -1607,6 +1607,10 @@ begin
                         when "10"       => SdrSta <= "010";                         -- refresh (more than 8 cycles)
                         when others     => SdrSta <= "011";                         -- mode register set
                     end case;
+                elsif( RstSeq(4 downto 1) = "1010" and pRomActive2 = '1' )then
+                    SdrSta <= "000";                                                -- preserve Slot 2 ROM in SDRAM
+                elsif( RstSeq(4 downto 1) = "1011" and pRomActive1 = '1' )then
+                    SdrSta <= "000";                                                -- preserve Slot 1 ROM in SDRAM
                 elsif( RstSeq(4 downto 3) /= "11" )then
                     SdrSta <= "101";                                                -- Write (Initialize memory content)
                 elsif( iSltRfsh_n = '0' and VideoDLClk = '1' )then
@@ -1741,7 +1745,7 @@ begin
         end if;
     end process;
 
-    pRomAck <= '1' when (ff_sdr_seq = "010" and VideoDLClk = '0' and pRomReq = '1' and pRomWr = '1') else '0';
+    pRomAck <= '1' when (VideoDLClk = '0' and VideoDHClk = '1' and RstSeq(4 downto 3) = "11" and pRomReq = '1' and pRomWr = '1') else '0';
 
     -- Clear address for DRAM initialization
     process( memclk )
