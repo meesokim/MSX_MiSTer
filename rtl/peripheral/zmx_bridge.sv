@@ -56,10 +56,10 @@ module zmx_bridge
 localparam CMD_ZMX_POLL        = 8'h68;
 localparam CMD_ZMX_ADDR        = 8'h69;
 localparam CMD_ZMX_RESP        = 8'h6A;
-localparam CMD_ZMX_ROM_START   = 8'h70;
-localparam CMD_ZMX_ROM_DATA    = 8'h71;
-localparam CMD_ZMX_ROM_END     = 8'h72;
-localparam CMD_ZMX_ROM_UNMOUNT = 8'h73;
+localparam CMD_ZMX_ROM_START   = 8'h78;
+localparam CMD_ZMX_ROM_DATA    = 8'h79;
+localparam CMD_ZMX_ROM_END     = 8'h7A;
+localparam CMD_ZMX_ROM_UNMOUNT = 8'h7B;
 
 // Commands matching zmxbus.h
 localparam RD_SLTSL1 = 8'h00;
