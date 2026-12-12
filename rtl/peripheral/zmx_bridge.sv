@@ -49,7 +49,10 @@ module zmx_bridge
 	output reg  [2:0] rom_map2 = 0,
 	output reg        rom_active1 = 0,
 	output reg        rom_active2 = 0,
-	output reg        core_reset = 0
+	output reg        core_reset = 0,
+	output reg        vram_dma = 0,
+	output reg [15:0] audio_l = 0,
+	output reg [15:0] audio_r = 0
 );
 
 // SPI commands (matching Main_MiSTer / zmxdrive)
@@ -60,6 +63,9 @@ localparam CMD_ZMX_ROM_START   = 8'h78;
 localparam CMD_ZMX_ROM_DATA    = 8'h79;
 localparam CMD_ZMX_ROM_END     = 8'h7A;
 localparam CMD_ZMX_ROM_UNMOUNT = 8'h7B;
+localparam CMD_ZMX_MV2_FRAME   = 8'h7C;
+localparam CMD_ZMX_MV2_AUDIO   = 8'h7D;
+localparam CMD_ZMX_MV2_STOP    = 8'h7E;
 
 // Commands matching zmxbus.h
 localparam RD_SLTSL1 = 8'h00;
@@ -104,17 +110,31 @@ reg [2:0]  hold_cnt    = 0;
 // Reset timer for launching the game cleanly
 reg [19:0] reset_timer = 0;
 
-// 64-word circular FIFO for CMD_ZMX_ROM_DATA streaming
-reg [15:0] rom_fifo[64];
-reg  [5:0] fifo_wptr       = 0;
-reg  [5:0] fifo_rptr       = 0;
-reg  [6:0] fifo_cnt        = 0;
+// 8192-word circular FIFO for CMD_ZMX_ROM_DATA & CMD_ZMX_MV2_FRAME streaming
+reg [15:0] rom_fifo[8192];
+reg [12:0] fifo_wptr       = 0;
+reg [12:0] fifo_rptr       = 0;
+reg [13:0] fifo_cnt        = 0;
 reg [15:0] cur_word        = 0;
 reg  [1:0] data_seq        = 0;
 reg        rom_end_pending = 0;
+reg        mv2_page        = 0;
+reg        vram_end_pending = 0;
+
+// 8192-word (4096 stereo samples = ~93ms @ 44.1kHz) PCM FIFO for MV2 audio
+reg [15:0] pcm_fifo[8192];
+reg [12:0] pcm_wptr        = 0;
+reg [12:0] pcm_rptr        = 0;
+reg [13:0] pcm_cnt         = 0;
+reg  [8:0] pcm_div         = 0;
+reg        pcm_pop_seq     = 0;
 
 wire active_slot_rom = slot_sel ? rom_active2 : rom_active1;
-wire new_rom_word    = io_enable && io_strobe && (byte_cnt >= 1) && (spi_cmd == CMD_ZMX_ROM_DATA);
+wire new_rom_word    = io_enable && io_strobe && (
+	((byte_cnt >= 1) && (spi_cmd == CMD_ZMX_ROM_DATA)) ||
+	((byte_cnt >= 2) && (spi_cmd == CMD_ZMX_MV2_FRAME))
+);
+wire new_pcm_word    = io_enable && io_strobe && (byte_cnt >= 1) && (spi_cmd == CMD_ZMX_MV2_AUDIO);
 wire target_slot     = io_din[7] ? slot_sel : io_din[0];
 wire usr_reset_flag  = reset && !core_reset && !active_slot_rom;
 
@@ -156,7 +176,17 @@ always @(posedge clk_sys) begin
 		fifo_rptr       <= 0;
 		fifo_cnt        <= 0;
 		rom_end_pending <= 0;
+		vram_dma        <= 0;
+		mv2_page        <= 0;
+		vram_end_pending <= 0;
 		data_seq        <= 0;
+		pcm_wptr        <= 0;
+		pcm_rptr        <= 0;
+		pcm_cnt         <= 0;
+		pcm_div         <= 0;
+		pcm_pop_seq     <= 0;
+		audio_l         <= 0;
+		audio_r         <= 0;
 		rom_active1     <= 0;
 		rom_active2     <= 0;
 		rom_map1        <= 0;
@@ -170,6 +200,43 @@ always @(posedge clk_sys) begin
 			core_reset  <= 1'b1;
 		end else begin
 			core_reset  <= 1'b0;
+		end
+
+		// PCM FIFO push & 44.1kHz stereo playback (21.47727MHz / 487 = 44,101Hz)
+		if (new_pcm_word) begin
+			pcm_fifo[pcm_wptr] <= io_din;
+			pcm_wptr           <= pcm_wptr + 1'd1;
+		end
+
+		if (io_enable && io_strobe && (byte_cnt == 0) && (io_din[7:0] == CMD_ZMX_MV2_STOP)) begin
+			pcm_wptr    <= 0;
+			pcm_rptr    <= 0;
+			pcm_cnt     <= 0;
+			pcm_pop_seq <= 0;
+			audio_l     <= 0;
+			audio_r     <= 0;
+		end else if (pcm_pop_seq) begin
+			pcm_pop_seq <= 1'b0;
+			audio_r     <= pcm_fifo[pcm_rptr];
+			pcm_rptr    <= pcm_rptr + 1'd1;
+			if (new_pcm_word) pcm_cnt <= pcm_cnt; // push 1 + pop 1
+			else              pcm_cnt <= pcm_cnt - 1'd1;
+		end else if (pcm_div >= 9'd486) begin
+			pcm_div <= 9'd0;
+			if (pcm_cnt >= 14'd2) begin
+				audio_l     <= pcm_fifo[pcm_rptr];
+				pcm_rptr    <= pcm_rptr + 1'd1;
+				pcm_pop_seq <= 1'b1;
+				if (new_pcm_word) pcm_cnt <= pcm_cnt; // push 1 + pop 1
+				else              pcm_cnt <= pcm_cnt - 1'd1;
+			end else begin
+				audio_l <= 16'd0;
+				audio_r <= 16'd0;
+				if (new_pcm_word) pcm_cnt <= pcm_cnt + 1'd1;
+			end
+		end else begin
+			pcm_div <= pcm_div + 1'd1;
+			if (new_pcm_word) pcm_cnt <= pcm_cnt + 1'd1;
 		end
 
 		// FIFO push on SPI word strobe
@@ -199,6 +266,10 @@ always @(posedge clk_sys) begin
 						if (!rom_slot) rom_active1 <= 1'b1;
 						else           rom_active2 <= 1'b1;
 						reset_timer     <= 20'd500000; // Trigger ~23ms clean cold reset to boot game
+					end else if (vram_end_pending) begin
+						vram_end_pending <= 1'b0;
+						vram_dma         <= 1'b0;
+						rom_req          <= 1'b0;
 					end
 				end
 			end
@@ -207,7 +278,10 @@ always @(posedge clk_sys) begin
 				rom_data <= cur_word[7:0];
 				rom_wr   <= 1'b1;
 				if (rom_ack) begin
-					rom_addr <= rom_addr + 1'd1;
+					if (vram_dma && rom_addr[12:0] == 13'h17FF)
+						rom_addr <= {6'd0, mv2_page, 14'h2000};
+					else
+						rom_addr <= rom_addr + 1'd1;
 					rom_data <= cur_word[15:8];
 					rom_wr   <= 1'b1;
 					data_seq <= 2'd2;
@@ -218,7 +292,10 @@ always @(posedge clk_sys) begin
 				rom_data <= cur_word[15:8];
 				rom_wr   <= 1'b1;
 				if (rom_ack) begin
-					rom_addr <= rom_addr + 1'd1;
+					if (vram_dma && rom_addr[12:0] == 13'h17FF)
+						rom_addr <= {6'd0, mv2_page, 14'h2000};
+					else
+						rom_addr <= rom_addr + 1'd1;
 					rom_wr   <= 1'b0;
 					data_seq <= 2'd0;
 				end
@@ -234,6 +311,7 @@ always @(posedge clk_sys) begin
 		if (!io_enable) begin
 			ext_active <= 0;
 			byte_cnt   <= 0;
+			if (vram_dma) vram_end_pending <= 1'b1;
 		end else if (io_strobe) begin
 			byte_cnt <= byte_cnt + 1'd1;
 			if (byte_cnt == 0) begin
@@ -254,19 +332,21 @@ always @(posedge clk_sys) begin
 					end
 					CMD_ZMX_ROM_START: begin
 						ext_active      <= 0;
+						vram_dma        <= 1'b0;
+						vram_end_pending <= 1'b0;
 						rom_req         <= 1'b1; // Halt CPU, engage SDRAM loader
 						rom_addr        <= 21'd0;
 						rom_wr          <= 1'b0;
 						data_seq        <= 2'd0;
-						fifo_wptr       <= 6'd0;
-						fifo_rptr       <= 6'd0;
-						fifo_cnt        <= 7'd0;
+						fifo_wptr       <= 13'd0;
+						fifo_rptr       <= 13'd0;
+						fifo_cnt        <= 14'd0;
 						rom_end_pending <= 1'b0;
 						req_pending     <= 1'b0;
 					end
 					CMD_ZMX_ROM_DATA: begin
 						ext_active <= 1;
-						ext_dout   <= {8'hA5, 1'b0, fifo_cnt};
+						ext_dout   <= {2'b10, fifo_cnt};
 					end
 					CMD_ZMX_ROM_END: begin
 						ext_active <= 0;
@@ -281,18 +361,40 @@ always @(posedge clk_sys) begin
 					end
 					CMD_ZMX_ROM_UNMOUNT: begin
 						ext_active      <= 0;
+						vram_dma        <= 1'b0;
+						vram_end_pending <= 1'b0;
 						rom_req         <= 1'b0;
 						rom_wr          <= 1'b0;
 						data_seq        <= 2'd0;
-						fifo_wptr       <= 6'd0;
-						fifo_rptr       <= 6'd0;
-						fifo_cnt        <= 7'd0;
+						fifo_wptr       <= 13'd0;
+						fifo_rptr       <= 13'd0;
+						fifo_cnt        <= 14'd0;
 						rom_end_pending <= 1'b0;
 						rom_active1     <= 1'b0;
 						rom_active2     <= 1'b0;
 						rom_map1        <= 3'd0;
 						rom_map2        <= 3'd0;
 						reset_timer     <= 20'd500000;
+					end
+					CMD_ZMX_MV2_FRAME: begin
+						ext_active       <= 0;
+						vram_dma         <= 1'b1;
+						vram_end_pending <= 1'b0;
+						rom_req          <= 1'b1;
+						rom_wr           <= 1'b0;
+						data_seq         <= 2'd0;
+						fifo_wptr        <= 13'd0;
+						fifo_rptr        <= 13'd0;
+						fifo_cnt         <= 14'd0;
+						rom_end_pending  <= 1'b0;
+					end
+					CMD_ZMX_MV2_AUDIO: begin
+						ext_active <= 0;
+					end
+					CMD_ZMX_MV2_STOP: begin
+						ext_active       <= 0;
+						vram_dma         <= 1'b0;
+						vram_end_pending <= 1'b0;
 					end
 					default: begin
 						ext_active <= 0;
@@ -324,13 +426,17 @@ always @(posedge clk_sys) begin
 				end else if (spi_cmd == CMD_ZMX_ROM_DATA) begin
 					// Word 1+: 16-bit ROM data word
 					ext_active <= 1;
-					ext_dout   <= {8'hA5, 1'b0, fifo_cnt};
+					ext_dout   <= {2'b10, fifo_cnt};
+				end else if (spi_cmd == CMD_ZMX_MV2_FRAME) begin
+					// Word 1: bit 0 = target VRAM page (0 = 0x0000/0x2000, 1 = 0x4000/0x6000)
+					mv2_page <= io_din[0];
+					rom_addr <= io_din[0] ? 21'h004000 : 21'h000000;
 				end
 			end else begin
 				// Subsequent words (byte_cnt >= 2)
 				if (spi_cmd == CMD_ZMX_ROM_DATA) begin
 					ext_active <= 1;
-					ext_dout   <= {8'hA5, 1'b0, fifo_cnt};
+					ext_dout   <= {2'b10, fifo_cnt};
 				end else if (spi_cmd == CMD_ZMX_POLL) begin
 					if (byte_cnt == 2) begin
 						// Word 2: HPS is reading req_addr! Keep req_addr valid on bus!

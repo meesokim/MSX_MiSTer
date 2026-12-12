@@ -187,8 +187,13 @@ wire [15:0] fm    = {audioOPLL, 2'b00} + {1'b0, audioPSG, 5'b00000};
 wire [16:0] audio = {pcm[16], pcm[16:1]} + {fm[15], fm};
 
 wire [15:0] compr[7:0] = '{ {1'b1, audio[13:0], 1'b0}, 16'h8000, 16'h8000, 16'h8000, 16'h7FFF, 16'h7FFF, 16'h7FFF,  {1'b0, audio[13:0], 1'b0}};
-assign AUDIO_L = compr[audio[16:14]];
-assign AUDIO_R = AUDIO_L;
+wire [15:0] base_audio = compr[audio[16:14]];
+wire [15:0] zmx_audio_l;
+wire [15:0] zmx_audio_r;
+wire signed [16:0] mix_audio_l = $signed({base_audio[15], base_audio}) + $signed({zmx_audio_l[15], zmx_audio_l});
+wire signed [16:0] mix_audio_r = $signed({base_audio[15], base_audio}) + $signed({zmx_audio_r[15], zmx_audio_r});
+assign AUDIO_L = (mix_audio_l > 17'sd32767) ? 16'sh7FFF : (mix_audio_l < -17'sd32768) ? 16'sh8000 : mix_audio_l[15:0];
+assign AUDIO_R = (mix_audio_r > 17'sd32767) ? 16'sh7FFF : (mix_audio_r < -17'sd32768) ? 16'sh8000 : mix_audio_r[15:0];
 assign AUDIO_S = 1;
 assign AUDIO_MIX = 0;
 
@@ -353,7 +358,8 @@ emsx_top emsx
 	.pRomMap1(rom_map1),
 	.pRomMap2(rom_map2),
 	.pRomActive1(rom_active1),
-	.pRomActive2(rom_active2)
+	.pRomActive2(rom_active2),
+	.pVramDma(zmx_vram_dma & ~ioctl_download)
 );
 
 // ZMX Bridge & ROM Loader signals
@@ -382,6 +388,7 @@ wire  [2:0] zmx_rom_map1;
 wire  [2:0] zmx_rom_map2;
 wire        zmx_rom_active1;
 wire        zmx_rom_active2;
+wire        zmx_vram_dma;
 
 // OSD ioctl download support
 reg         ioctl_active1 = 0;
@@ -451,7 +458,10 @@ zmx_bridge zmx_bridge
 	.rom_map2(zmx_rom_map2),
 	.rom_active1(zmx_rom_active1),
 	.rom_active2(zmx_rom_active2),
-	.core_reset(zmx_core_reset)
+	.core_reset(zmx_core_reset),
+	.vram_dma(zmx_vram_dma),
+	.audio_l(zmx_audio_l),
+	.audio_r(zmx_audio_r)
 );
 
 altddio_out

@@ -132,7 +132,8 @@ entity emsx_top is
         pRomMap1        : in    std_logic_vector(  2 downto 0 ) := (others => '0');
         pRomMap2        : in    std_logic_vector(  2 downto 0 ) := (others => '0');
         pRomActive1     : in    std_logic := '0';
-        pRomActive2     : in    std_logic := '0'
+        pRomActive2     : in    std_logic := '0';
+        pVramDma        : in    std_logic := '0'
     );
 end emsx_top;
 
@@ -1553,7 +1554,8 @@ begin
     -- VRAM     : VRAM                  700000-7FFFFF (1024 kB)
     -- I/O      : Kanji-data            640000-67FFFF ( 256 kB)
 
-    CpuAdr(22 downto 20) <= "101"                       when( pRomReq = '1' and pRomSlot = '0' )else
+    CpuAdr(22 downto 20) <= "111"                       when( pRomReq = '1' and pVramDma = '1' )else
+                            "101"                       when( pRomReq = '1' and pRomSlot = '0' )else
                             "10" & pRomAddr(20)         when( pRomReq = '1' and pRomSlot = '1' )else
                             "0" & MapAdr(21 downto 20)  when( iSltMap  = '1' and FullRAM = '1' )else    -- 0xxxxx => 4096 kB RAM
                             "00" & MapAdr(20)           when( iSltMap  = '1' )else                      -- 0xxxxx => 2048 kB RAM
@@ -1562,7 +1564,8 @@ begin
                             "110";                                                                      -- 6xxxxx => 1024 kB ESE-RAM
 --                          "111";                                                                      -- 7xxxxx => 1024 kB Video RAM
 
-    CpuAdr(19 downto 0)  <= pRomAddr(19 downto  0)           when( pRomReq = '1' )else
+    CpuAdr(19 downto 0)  <= "0000" & pRomAddr(14 downto 0) & "0" when( pRomReq = '1' and pVramDma = '1' )else
+                            pRomAddr(19 downto  0)                when( pRomReq = '1' )else
                             MapAdr (19 downto  0)           when( iSltMap  = '1' )else      -- 000000-3FFFFF (4096 kB)  Slot3-0
                             Scc2Adr(19 downto  0)           when( iSltScc2 = '1' )else      -- 400000-5FFFFF (2048 kB)  Slot2
                             Scc1Adr(19 downto  0)           when( iSltScc1 = '1' )else      -- 500000-5FFFFF (1024 kB)  Slot1
