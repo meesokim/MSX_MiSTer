@@ -57,7 +57,7 @@ localparam CONF_STR = {
 	"-;",
 	"O4,Slot1,Empty,MegaSCC+ 1MB;",
 	"O56,Slot2,Empty,MegaSCC+ 2MB,MegaRAM ASCII-8K 1MB,MegaRAM ASCII-16K 2MB;",
-	"OIJ,ZMX Bridge,Disabled,Slot 1,Slot 2;",
+	"OIJ,ZMX Bridge,Slot 1,Slot 2,Disabled;",
 	"-;",
 	"O7,Internal Mapper,2048KB RAM,4096KB RAM;",
 	"-;",
@@ -332,7 +332,7 @@ emsx_top emsx
 	.pAudioTRPCM(audioTRPCM), //8bits  signed
 
 	// ZMX Slot Extension
-	.pZmxSlotSel(status[19]),
+	.pZmxSlotSel(status[18]),
 	.pZmxWait_n(zmx_wait_n),
 	.pZmxSltCs(zmx_slt_cs),
 	.pZmxSltMerq_n(zmx_slt_merq_n),
@@ -430,9 +430,10 @@ zmx_bridge zmx_bridge
 	.clk_sys(clk_sys),
 	.reset(reset),
 	.init_reset(init_reset),
+	.user_reset(status[0] | status[10] | buttons[1]),
 	.EXT_BUS(ext_bus),
-	.enable(|status[19:18]),
-	.slot_sel(status[19]),
+	.enable(~status[19]),
+	.slot_sel(status[18]),
 	.slt_cs(zmx_slt_cs),
 	.slt_merq_n(zmx_slt_merq_n),
 	.slt_rfsh_n(zmx_slt_rfsh_n),

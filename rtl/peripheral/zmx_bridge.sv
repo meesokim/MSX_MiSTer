@@ -14,6 +14,7 @@ module zmx_bridge
 	input             clk_sys,
 	input             reset,
 	input             init_reset,
+	input             user_reset,
 
 	// MiSTer EXT_BUS interface
 	inout      [35:0] EXT_BUS,
@@ -195,6 +196,12 @@ always @(posedge clk_sys) begin
 		core_reset      <= 0;
 		reset_timer     <= 0;
 	end else begin
+		// Return to ZMXDrive launcher on explicit user/OSD reset
+		if (user_reset && !core_reset) begin
+			rom_active1 <= 0;
+			rom_active2 <= 0;
+		end
+
 		// Core reset timer (persists across reset so full ~23ms cold reset pulse completes)
 		if (reset_timer != 0) begin
 			reset_timer <= reset_timer - 1'd1;
