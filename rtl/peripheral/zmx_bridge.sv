@@ -463,6 +463,19 @@ always @(posedge clk_sys) begin
 						end
 					end else if (byte_cnt == 4 && !is_read) begin
 						// Word 4: Single-session write complete! HPS ack received
+						// If io_din[0]=1, atomically engage VRAM DMA before releasing req_pending
+						// so WAIT_n never glitches between CMD_ZMX_POLL and CMD_ZMX_MV2_FRAME.
+						if (io_din[0]) begin
+							vram_dma         <= 1'b1;
+							vram_end_pending <= 1'b0;
+							rom_req          <= 1'b1;
+							rom_wr           <= 1'b0;
+							data_seq         <= 2'd0;
+							fifo_wptr        <= 13'd0;
+							fifo_rptr        <= 13'd0;
+							fifo_cnt         <= 14'd0;
+							rom_end_pending  <= 1'b0;
+						end
 						req_pending <= 0; // Releases CPU WAIT!
 						ext_active  <= 0;
 					end
