@@ -514,8 +514,8 @@ always @(posedge clk_sys) begin
 					state        <= S_DONE;
 				end else begin
 					timeout_cnt <= timeout_cnt + 1'd1;
-					// 21.48MHz clock: 100000 cycles = ~4.65ms timeout (gives HPS main loop sufficient time)
-					if (timeout_cnt >= 24'd100000) begin
+					// 21.48MHz clock: 2150000 cycles = ~100ms timeout (survives HPS UI/OS scheduling jitter)
+					if (timeout_cnt >= 24'd2150000) begin
 						// Safety Timeout: Release CPU and return 0xFF to prevent hang/black screen
 						slt_rdata    <= 8'hFF;
 						slt_rdata_en <= is_read;
