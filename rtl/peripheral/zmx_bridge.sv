@@ -67,6 +67,7 @@ localparam CMD_ZMX_ROM_UNMOUNT = 8'h7B;
 localparam CMD_ZMX_MV2_FRAME   = 8'h7C;
 localparam CMD_ZMX_MV2_AUDIO   = 8'h7D;
 localparam CMD_ZMX_MV2_STOP    = 8'h7E;
+localparam CMD_ZMX_MV2_SWAP    = 8'h7F;
 
 // Commands matching zmxbus.h
 localparam RD_SLTSL1 = 8'h00;
@@ -122,9 +123,11 @@ reg        rom_end_pending = 0;
 reg        mv2_page        = 0;
 reg        vram_end_pending = 0;
 
-// 16KB Dual-Port M10K BRAM buffer for zero-wait MV2 frames (0x8000..0xBFFF)
-(* ramstyle = "M10K" *) reg [7:0] mv2_buf[16384];
+// 32KB Dual-Port M10K BRAM double-buffer (2x 16KB banks) for zero-wait MV2 frames (0x8000..0xBFFF)
+(* ramstyle = "M10K" *) reg [7:0] mv2_buf[32768];
 reg        mv2_buf_active = 0;
+reg        mv2_rbank      = 0;
+reg        mv2_wbank      = 0;
 reg [13:0] mv2_waddr      = 0;
 reg        mv2_wr_hi      = 0;
 reg  [7:0] mv2_hi_byte    = 0;
@@ -176,6 +179,8 @@ always @(posedge clk_sys) begin
 		slt_rdata_en_reg <= 0;
 		slt_rdata_io    <= 0;
 		mv2_buf_active  <= 0;
+		mv2_rbank       <= 0;
+		mv2_wbank       <= 0;
 		mv2_waddr       <= 0;
 		mv2_wr_hi       <= 0;
 		timeout_cnt     <= 0;
@@ -219,22 +224,26 @@ always @(posedge clk_sys) begin
 			rom_active1    <= 0;
 			rom_active2    <= 0;
 			mv2_buf_active <= 0;
+			mv2_rbank      <= 0;
+			mv2_wbank      <= 0;
 		end
 		if (reset) begin
 			mv2_buf_active <= 0;
+			mv2_rbank      <= 0;
+			mv2_wbank      <= 0;
 		end
 
-		// Synchronous 16KB MV2 BRAM read/write (1-clock M10K latency, zero Z80 wait)
-		mv2_rdata <= mv2_buf[slt_addr[13:0]];
+		// Synchronous 32KB (2x 16KB) MV2 BRAM read/write (1-clock M10K latency, zero Z80 wait)
+		mv2_rdata <= mv2_buf[{mv2_rbank, slt_addr[13:0]}];
 		if (new_mv2_word) begin
-			mv2_buf[mv2_waddr] <= io_din[7:0];
-			mv2_hi_byte        <= io_din[15:8];
-			mv2_waddr          <= mv2_waddr + 1'd1;
-			mv2_wr_hi          <= 1'b1;
+			mv2_buf[{mv2_wbank, mv2_waddr}] <= io_din[7:0];
+			mv2_hi_byte                     <= io_din[15:8];
+			mv2_waddr                       <= mv2_waddr + 1'd1;
+			mv2_wr_hi                       <= 1'b1;
 		end else if (mv2_wr_hi) begin
-			mv2_buf[mv2_waddr] <= mv2_hi_byte;
-			mv2_waddr          <= mv2_waddr + 1'd1;
-			mv2_wr_hi          <= 1'b0;
+			mv2_buf[{mv2_wbank, mv2_waddr}] <= mv2_hi_byte;
+			mv2_waddr                       <= mv2_waddr + 1'd1;
+			mv2_wr_hi                       <= 1'b0;
 		end
 
 		// Core reset timer (persists across reset so full ~23ms cold reset pulse completes)
@@ -433,6 +442,12 @@ always @(posedge clk_sys) begin
 						vram_dma         <= 1'b0;
 						vram_end_pending <= 1'b0;
 						mv2_buf_active   <= 1'b0;
+						mv2_rbank        <= 1'b0;
+						mv2_wbank        <= 1'b0;
+					end
+					CMD_ZMX_MV2_SWAP: begin
+						ext_active     <= 0;
+						mv2_buf_active <= 1'b1;
 					end
 					default: begin
 						ext_active <= 0;
@@ -466,9 +481,13 @@ always @(posedge clk_sys) begin
 					ext_active <= 1;
 					ext_dout   <= {2'b10, fifo_cnt};
 				end else if (spi_cmd == CMD_ZMX_MV2_FRAME) begin
-					// Word 1: reset BRAM write pointer to 0x0000 (maps to MSX 0x8000)
+					// Word 1: select write bank (io_din[0]) & reset BRAM write pointer to 0x0000
+					mv2_wbank <= io_din[0];
 					mv2_waddr <= 14'd0;
 					mv2_wr_hi <= 1'b0;
+				end else if (spi_cmd == CMD_ZMX_MV2_SWAP) begin
+					// Word 1: switch Z80 read bank (io_din[0]) to the preloaded buffer
+					mv2_rbank <= io_din[0];
 				end
 			end else begin
 				// Subsequent words (byte_cnt >= 2)
