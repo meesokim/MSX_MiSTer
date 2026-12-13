@@ -528,11 +528,7 @@ always @(posedge clk_sys) begin
 			end
 
 			S_DONE: begin
-				if (!slt_rd_n || !slt_wr_n) begin
-					hold_cnt <= 3'd3;
-				end else if (hold_cnt != 0) begin
-					hold_cnt <= hold_cnt - 3'd1;
-				end else begin
+				if (slt_rd_n && slt_wr_n) begin
 					slt_rdata_en <= 0;
 					slt_rdata_io <= 0;
 					state        <= S_IDLE;
