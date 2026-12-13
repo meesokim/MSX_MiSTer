@@ -34,8 +34,8 @@ module zmx_bridge
 	input             slt_busdir,      // 1 = internal MSX I/O device owns this port
 	input      [15:0] slt_addr,        // 16-bit address
 	input       [7:0] slt_wdata,       // 8-bit write data
-	output reg  [7:0] slt_rdata,       // 8-bit read data
-	output reg        slt_rdata_en,    // 1 = read data valid
+	output      [7:0] slt_rdata,       // 8-bit read data
+	output            slt_rdata_en,    // 1 = read data valid
 	output reg        slt_rdata_io,    // 1 = read data is an I/O response (not slot memory)
 	output            cpu_wait_n,      // CPU Wait signal (Active Low)
 
@@ -122,6 +122,14 @@ reg        rom_end_pending = 0;
 reg        mv2_page        = 0;
 reg        vram_end_pending = 0;
 
+// 16KB Dual-Port M10K BRAM buffer for zero-wait MV2 frames (0x8000..0xBFFF)
+(* ramstyle = "M10K" *) reg [7:0] mv2_buf[16384];
+reg        mv2_buf_active = 0;
+reg [13:0] mv2_waddr      = 0;
+reg        mv2_wr_hi      = 0;
+reg  [7:0] mv2_hi_byte    = 0;
+reg  [7:0] mv2_rdata      = 8'hFF;
+
 // 8192-word (4096 stereo samples = ~93ms @ 44.1kHz) PCM FIFO for MV2 audio
 reg [15:0] pcm_fifo[8192];
 reg [12:0] pcm_wptr        = 0;
@@ -131,17 +139,24 @@ reg  [8:0] pcm_div         = 0;
 reg        pcm_pop_seq     = 0;
 
 wire active_slot_rom = slot_sel ? rom_active2 : rom_active1;
-wire new_rom_word    = io_enable && io_strobe && (
-	((byte_cnt >= 1) && (spi_cmd == CMD_ZMX_ROM_DATA)) ||
-	((byte_cnt >= 2) && (spi_cmd == CMD_ZMX_MV2_FRAME))
-);
+wire new_rom_word    = io_enable && io_strobe && ((byte_cnt >= 1) && (spi_cmd == CMD_ZMX_ROM_DATA));
+wire new_mv2_word    = io_enable && io_strobe && ((byte_cnt >= 2) && (spi_cmd == CMD_ZMX_MV2_FRAME));
 wire new_pcm_word    = io_enable && io_strobe && (byte_cnt >= 1) && (spi_cmd == CMD_ZMX_MV2_AUDIO);
 wire target_slot     = io_din[7] ? slot_sel : io_din[0];
 wire usr_reset_flag  = reset && !core_reset && !active_slot_rom;
 
+reg  [7:0] slt_rdata_reg    = 8'hFF;
+reg        slt_rdata_en_reg = 1'b0;
+
+// Zero-wait read hit on 16KB MV2 BRAM (0x8000..0xBFFF)
+wire mv2_hit = enable && !active_slot_rom && !reset && mv2_buf_active && slt_cs && !slt_merq_n && !slt_rd_n && (slt_addr[15:14] == 2'b10);
+
+assign slt_rdata    = mv2_hit ? mv2_rdata : slt_rdata_reg;
+assign slt_rdata_en = mv2_hit | slt_rdata_en_reg;
+
 // When a game ROM is active, do NOT intercept memory cycles -- MSX hardware runs it directly!
 // Only intercept I/O port 0x77 (Zemina90 mapper) if needed; never stall BIOS on unmapped I/O (e.g. 0xBA).
-wire slot_mem = enable && !active_slot_rom && !reset && slt_cs && !slt_merq_n && (!slt_rd_n || !slt_wr_n);
+wire slot_mem = enable && !active_slot_rom && !reset && !mv2_hit && slt_cs && !slt_merq_n && (!slt_rd_n || !slt_wr_n);
 wire slot_io  = enable && !active_slot_rom && !reset && slt_m1_n && !slt_iorq_n && slt_merq_n && !slt_busdir && !slt_wr_n && (slt_addr[7:0] == 8'h77);
 wire is_read  = (req_cmd == RD_SLTSL1) || (req_cmd == RD_SLTSL2) || (req_cmd == RD_IO);
 
@@ -157,9 +172,12 @@ always @(posedge clk_sys) begin
 		req_cmd         <= 8'h00;
 		req_addr        <= 16'h0000;
 		req_wdata       <= 8'h00;
-		slt_rdata       <= 8'hFF;
-		slt_rdata_en    <= 0;
+		slt_rdata_reg    <= 8'hFF;
+		slt_rdata_en_reg <= 0;
 		slt_rdata_io    <= 0;
+		mv2_buf_active  <= 0;
+		mv2_waddr       <= 0;
+		mv2_wr_hi       <= 0;
 		timeout_cnt     <= 0;
 		hold_cnt        <= 0;
 
@@ -198,8 +216,25 @@ always @(posedge clk_sys) begin
 	end else begin
 		// Return to ZMXDrive launcher on explicit user/OSD reset
 		if (user_reset && !core_reset) begin
-			rom_active1 <= 0;
-			rom_active2 <= 0;
+			rom_active1    <= 0;
+			rom_active2    <= 0;
+			mv2_buf_active <= 0;
+		end
+		if (reset) begin
+			mv2_buf_active <= 0;
+		end
+
+		// Synchronous 16KB MV2 BRAM read/write (1-clock M10K latency, zero Z80 wait)
+		mv2_rdata <= mv2_buf[slt_addr[13:0]];
+		if (new_mv2_word) begin
+			mv2_buf[mv2_waddr] <= io_din[7:0];
+			mv2_hi_byte        <= io_din[15:8];
+			mv2_waddr          <= mv2_waddr + 1'd1;
+			mv2_wr_hi          <= 1'b1;
+		end else if (mv2_wr_hi) begin
+			mv2_buf[mv2_waddr] <= mv2_hi_byte;
+			mv2_waddr          <= mv2_waddr + 1'd1;
+			mv2_wr_hi          <= 1'b0;
 		end
 
 		// Core reset timer (persists across reset so full ~23ms cold reset pulse completes)
@@ -385,16 +420,10 @@ always @(posedge clk_sys) begin
 						reset_timer     <= 20'd500000;
 					end
 					CMD_ZMX_MV2_FRAME: begin
-						ext_active       <= 0;
-						vram_dma         <= 1'b1;
-						vram_end_pending <= 1'b0;
-						rom_req          <= 1'b1;
-						rom_wr           <= 1'b0;
-						data_seq         <= 2'd0;
-						fifo_wptr        <= 13'd0;
-						fifo_rptr        <= 13'd0;
-						fifo_cnt         <= 14'd0;
-						rom_end_pending  <= 1'b0;
+						ext_active     <= 0;
+						mv2_buf_active <= 1'b1;
+						mv2_waddr      <= 14'd0;
+						mv2_wr_hi      <= 1'b0;
 					end
 					CMD_ZMX_MV2_AUDIO: begin
 						ext_active <= 0;
@@ -403,6 +432,7 @@ always @(posedge clk_sys) begin
 						ext_active       <= 0;
 						vram_dma         <= 1'b0;
 						vram_end_pending <= 1'b0;
+						mv2_buf_active   <= 1'b0;
 					end
 					default: begin
 						ext_active <= 0;
@@ -419,7 +449,7 @@ always @(posedge clk_sys) begin
 					ext_dout   <= req_addr;
 				end else if (spi_cmd == CMD_ZMX_RESP) begin
 					// Legacy mode: HPS sends back read data: io_din[7:0]
-					slt_rdata   <= io_din[7:0];
+					slt_rdata_reg <= io_din[7:0];
 					req_pending <= 0; // Handshake: clear pending -> releases CPU WAIT
 				end else if (spi_cmd == CMD_ZMX_ROM_START) begin
 					// Word 1: [7:0] = slot (0=Slot 1, 1=Slot 2, bit7=auto slot_sel), [10:8] = mapper_type
@@ -436,9 +466,9 @@ always @(posedge clk_sys) begin
 					ext_active <= 1;
 					ext_dout   <= {2'b10, fifo_cnt};
 				end else if (spi_cmd == CMD_ZMX_MV2_FRAME) begin
-					// Word 1: bit 0 = target VRAM page (0 = 0x0000/0x2000, 1 = 0x4000/0x6000)
-					mv2_page <= io_din[0];
-					rom_addr <= io_din[0] ? 21'h004000 : 21'h000000;
+					// Word 1: reset BRAM write pointer to 0x0000 (maps to MSX 0x8000)
+					mv2_waddr <= 14'd0;
+					mv2_wr_hi <= 1'b0;
 				end
 			end else begin
 				// Subsequent words (byte_cnt >= 2)
@@ -453,9 +483,9 @@ always @(posedge clk_sys) begin
 					end else if (byte_cnt == 3) begin
 						if (is_read) begin
 							// Word 3: Single-session read complete! HPS sent rdata in io_din[7:0]
-							slt_rdata   <= io_din[7:0];
-							req_pending <= 0; // Releases CPU WAIT immediately!
-							ext_active  <= 0;
+							slt_rdata_reg <= io_din[7:0];
+							req_pending   <= 0; // Releases CPU WAIT immediately!
+							ext_active    <= 0;
 						end else begin
 							// Word 3: HPS is reading req_wdata! Keep wdata valid on bus!
 							ext_active <= 1;
@@ -463,19 +493,6 @@ always @(posedge clk_sys) begin
 						end
 					end else if (byte_cnt == 4 && !is_read) begin
 						// Word 4: Single-session write complete! HPS ack received
-						// If io_din[0]=1, atomically engage VRAM DMA before releasing req_pending
-						// so WAIT_n never glitches between CMD_ZMX_POLL and CMD_ZMX_MV2_FRAME.
-						if (io_din[0]) begin
-							vram_dma         <= 1'b1;
-							vram_end_pending <= 1'b0;
-							rom_req          <= 1'b1;
-							rom_wr           <= 1'b0;
-							data_seq         <= 2'd0;
-							fifo_wptr        <= 13'd0;
-							fifo_rptr        <= 13'd0;
-							fifo_cnt         <= 14'd0;
-							rom_end_pending  <= 1'b0;
-						end
 						req_pending <= 0; // Releases CPU WAIT!
 						ext_active  <= 0;
 					end
@@ -485,17 +502,17 @@ always @(posedge clk_sys) begin
 
 		// --- MSX Slot Bus Cycle State Machine ---
 		if (reset) begin
-			state        <= S_IDLE;
-			req_pending  <= 0;
-			slt_rdata_en <= 0;
-			slt_rdata_io <= 0;
-			timeout_cnt  <= 0;
-			hold_cnt     <= 0;
+			state            <= S_IDLE;
+			req_pending      <= 0;
+			slt_rdata_en_reg <= 0;
+			slt_rdata_io     <= 0;
+			timeout_cnt      <= 0;
+			hold_cnt         <= 0;
 		end else case (state)
 			S_IDLE: begin
-				slt_rdata_en <= 0;
-				slt_rdata_io <= 0;
-				hold_cnt     <= 0;
+				slt_rdata_en_reg <= 0;
+				slt_rdata_io     <= 0;
+				hold_cnt         <= 0;
 				if (slot_mem && !slt_rd_n) begin
 					timeout_cnt <= 0;
 					req_pending <= 1;
@@ -528,30 +545,30 @@ always @(posedge clk_sys) begin
 			S_WAIT_HPS: begin
 				// Handshake complete when HPS responds with CMD_ZMX_RESP (which clears req_pending)
 				if (!req_pending) begin
-					slt_rdata_en <= is_read;
-					slt_rdata_io <= (req_cmd == RD_IO);
-					hold_cnt     <= 3'd3;
-					state        <= S_DONE;
+					slt_rdata_en_reg <= is_read;
+					slt_rdata_io     <= (req_cmd == RD_IO);
+					hold_cnt         <= 3'd3;
+					state            <= S_DONE;
 				end else begin
 					timeout_cnt <= timeout_cnt + 1'd1;
 					// 21.48MHz clock: 2150000 cycles = ~100ms timeout (survives HPS UI/OS scheduling jitter)
 					if (timeout_cnt >= 24'd2150000) begin
 						// Safety Timeout: Release CPU and return 0xFF to prevent hang/black screen
-						slt_rdata    <= 8'hFF;
-						slt_rdata_en <= is_read;
-						slt_rdata_io <= (req_cmd == RD_IO);
-						hold_cnt     <= 3'd3;
-						req_pending  <= 0;
-						state        <= S_DONE;
+						slt_rdata_reg    <= 8'hFF;
+						slt_rdata_en_reg <= is_read;
+						slt_rdata_io     <= (req_cmd == RD_IO);
+						hold_cnt         <= 3'd3;
+						req_pending      <= 0;
+						state            <= S_DONE;
 					end
 				end
 			end
 
 			S_DONE: begin
 				if (slt_rd_n && slt_wr_n) begin
-					slt_rdata_en <= 0;
-					slt_rdata_io <= 0;
-					state        <= S_IDLE;
+					slt_rdata_en_reg <= 0;
+					slt_rdata_io     <= 0;
+					state            <= S_IDLE;
 				end
 			end
 		endcase
