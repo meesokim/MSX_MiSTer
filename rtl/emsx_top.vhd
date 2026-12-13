@@ -1564,7 +1564,7 @@ begin
                             "110";                                                                      -- 6xxxxx => 1024 kB ESE-RAM
 --                          "111";                                                                      -- 7xxxxx => 1024 kB Video RAM
 
-    CpuAdr(19 downto 0)  <= "0000" & pRomAddr(14 downto 0) & "0" when( pRomReq = '1' and pVramDma = '1' )else
+    CpuAdr(19 downto 0)  <= vram_page(3 downto 0) & pRomAddr(14 downto 0) & "0" when( pRomReq = '1' and pVramDma = '1' )else
                             pRomAddr(19 downto  0)                when( pRomReq = '1' )else
                             MapAdr (19 downto  0)           when( iSltMap  = '1' )else      -- 000000-3FFFFF (4096 kB)  Slot3-0
                             Scc2Adr(19 downto  0)           when( iSltScc2 = '1' )else      -- 400000-5FFFFF (2048 kB)  Slot2
