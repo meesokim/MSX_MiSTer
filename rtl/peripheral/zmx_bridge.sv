@@ -139,8 +139,9 @@ wire target_slot     = io_din[7] ? slot_sel : io_din[0];
 wire usr_reset_flag  = reset && !core_reset && !active_slot_rom;
 
 // When a game ROM is active, do NOT intercept memory cycles -- MSX hardware runs it directly!
+// Only intercept I/O port 0x77 (Zemina90 mapper) if needed; never stall BIOS on unmapped I/O (e.g. 0xBA).
 wire slot_mem = enable && !active_slot_rom && !reset && slt_cs && !slt_merq_n && (!slt_rd_n || !slt_wr_n);
-wire slot_io  = enable && !reset && slt_m1_n && !slt_iorq_n && slt_merq_n && !slt_busdir && (!slt_rd_n || !slt_wr_n);
+wire slot_io  = enable && !active_slot_rom && !reset && slt_m1_n && !slt_iorq_n && slt_merq_n && !slt_busdir && !slt_wr_n && (slt_addr[7:0] == 8'h77);
 wire is_read  = (req_cmd == RD_SLTSL1) || (req_cmd == RD_SLTSL2) || (req_cmd == RD_IO);
 
 assign cpu_wait_n = ~(
