@@ -52,6 +52,7 @@ module zmx_bridge
 	output reg        rom_active2 = 0,
 	output reg        core_reset = 0,
 	output reg        vram_dma = 0,
+	output reg        mv2_buf_active = 0,
 	output reg [15:0] audio_l = 0,
 	output reg [15:0] audio_r = 0
 );
@@ -125,7 +126,6 @@ reg        vram_end_pending = 0;
 
 // 32KB Dual-Port M10K BRAM double-buffer (2x 16KB banks) for zero-wait MV2 frames (0x8000..0xBFFF)
 (* ramstyle = "M10K" *) reg [7:0] mv2_buf[32768];
-reg        mv2_buf_active = 0;
 reg        mv2_rbank      = 0;
 reg        mv2_wbank      = 0;
 reg [13:0] mv2_waddr      = 0;

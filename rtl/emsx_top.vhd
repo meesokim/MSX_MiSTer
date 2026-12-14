@@ -133,7 +133,8 @@ entity emsx_top is
         pRomMap2        : in    std_logic_vector(  2 downto 0 ) := (others => '0');
         pRomActive1     : in    std_logic := '0';
         pRomActive2     : in    std_logic := '0';
-        pVramDma        : in    std_logic := '0'
+        pVramDma        : in    std_logic := '0';
+        pZmxMv2Active   : in    std_logic := '0'
     );
 end emsx_top;
 
@@ -671,10 +672,10 @@ begin
 	 Kmap <=  swioKmap when rising_edge(clk21m);
 
     -- cpu clock assignment
-    trueCen     <=  cpucen_10m      when( ff_clksel = '1' and reset /= '1' )else                            -- 10.74 MHz
+    trueCen     <=  cpucen_10m      when( (ff_clksel = '1' or pZmxMv2Active = '1') and reset /= '1' )else   -- 10.74 MHz
                     cpucen_5m       when( ff_clksel5m_n = '0' and reset /= '1' )else                        --  5.37 MHz
                     cpucen;                                                                                 --  3.58 MHz
-    trueCen_n   <=  cpucen_10m_n    when( ff_clksel = '1' and reset /= '1' )else                            -- 10.74 MHz
+    trueCen_n   <=  cpucen_10m_n    when( (ff_clksel = '1' or pZmxMv2Active = '1') and reset /= '1' )else   -- 10.74 MHz
                     cpucen_5m_n     when( ff_clksel5m_n = '0' and reset /= '1' )else                        --  5.37 MHz
                     cpucen_n;                                                                                 --  3.58 MHz
 
@@ -1059,13 +1060,13 @@ begin
 	    else
 
                 if( pSltMerq_n = '0' and jSltMerq_n = '1' )then
-                    if( ff_clksel = '1' )then
+                    if( ff_clksel = '1' or pZmxMv2Active = '1' )then
                         count := CustomSpeed;                               -- 8 MHz until 4 MHz
                     elsif( ff_clksel5m_n = '0' and (iSltScc1 = '1' or iSltScc2 = '1') )then
                         count := "0001";
                     end if;
                 elsif( pSltIorq_n = '0' and jSltIorq_n = '1' )then          -- wait for external bus
-                    if( ff_clksel = '1' )then
+                    if( ff_clksel = '1' or pZmxMv2Active = '1' )then
                         count := "0011";
                     elsif( ff_clksel5m_n = '0' )then
                         count := "0110";
@@ -1080,7 +1081,7 @@ begin
                     pSltWait_n <= '0';
                 elsif( count /= "0000" )then
                     pSltWait_n <= '0';
-                elsif( (ff_clksel = '1' or ff_clksel5m_n = '0') and OpllReq = '1' and OpllAck = '0' )then
+                elsif( (ff_clksel = '1' or pZmxMv2Active = '1' or ff_clksel5m_n = '0') and OpllReq = '1' and OpllAck = '0' )then
                     pSltWait_n <= '0';
                 elsif( ErmReq = '1' and adr(15 downto 13) = "010" and MmcAct = '1' )then
                     pSltWait_n <= '0';
@@ -2124,7 +2125,7 @@ begin
 		  wav     => pAudioOPLL
 	  );
 
-    OpllEnaWait     <=  '1' when( ff_clksel = '1' or ff_clksel5m_n = '0' )else
+    OpllEnaWait     <=  '1' when( ff_clksel = '1' or pZmxMv2Active = '1' or ff_clksel5m_n = '0' )else
                         '0';
 
     U34: work.system_timer

@@ -359,10 +359,12 @@ emsx_top emsx
 	.pRomMap2(rom_map2),
 	.pRomActive1(rom_active1),
 	.pRomActive2(rom_active2),
-	.pVramDma(zmx_vram_dma & ~ioctl_download)
+	.pVramDma(zmx_vram_dma & ~ioctl_download),
+	.pZmxMv2Active(zmx_mv2_active)
 );
 
 // ZMX Bridge & ROM Loader signals
+wire        zmx_mv2_active;
 wire        zmx_wait_n;
 wire        zmx_slt_cs;
 wire        zmx_slt_merq_n;
@@ -461,6 +463,7 @@ zmx_bridge zmx_bridge
 	.rom_active2(zmx_rom_active2),
 	.core_reset(zmx_core_reset),
 	.vram_dma(zmx_vram_dma),
+	.mv2_buf_active(zmx_mv2_active),
 	.audio_l(zmx_audio_l),
 	.audio_r(zmx_audio_r)
 );
