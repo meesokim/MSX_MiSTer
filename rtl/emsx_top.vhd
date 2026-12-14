@@ -1060,13 +1060,17 @@ begin
 	    else
 
                 if( pSltMerq_n = '0' and jSltMerq_n = '1' )then
-                    if( ff_clksel = '1' or pZmxMv2Active = '1' )then
+                    if( pZmxMv2Active = '1' )then
+                        count := "0000";                                    -- Full 10.74 MHz for MV2
+                    elsif( ff_clksel = '1' )then
                         count := CustomSpeed;                               -- 8 MHz until 4 MHz
                     elsif( ff_clksel5m_n = '0' and (iSltScc1 = '1' or iSltScc2 = '1') )then
                         count := "0001";
                     end if;
                 elsif( pSltIorq_n = '0' and jSltIorq_n = '1' )then          -- wait for external bus
-                    if( ff_clksel = '1' or pZmxMv2Active = '1' )then
+                    if( pZmxMv2Active = '1' )then
+                        count := "0010";
+                    elsif( ff_clksel = '1' )then
                         count := "0011";
                     elsif( ff_clksel5m_n = '0' )then
                         count := "0110";
