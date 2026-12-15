@@ -61,6 +61,7 @@ module zmx_bridge
 localparam CMD_ZMX_POLL        = 8'h68;
 localparam CMD_ZMX_ADDR        = 8'h69;
 localparam CMD_ZMX_RESP        = 8'h6A;
+localparam CMD_ZMX_MV2_STATUS  = 8'h6B;
 localparam CMD_ZMX_ROM_START   = 8'h78;
 localparam CMD_ZMX_ROM_DATA    = 8'h79;
 localparam CMD_ZMX_ROM_END     = 8'h7A;
@@ -133,11 +134,11 @@ reg        mv2_wr_hi      = 0;
 reg  [7:0] mv2_hi_byte    = 0;
 reg  [7:0] mv2_rdata      = 8'hFF;
 
-// 8192-word (4096 stereo samples = ~93ms @ 44.1kHz) PCM FIFO for MV2 audio
-reg [15:0] pcm_fifo[8192];
-reg [12:0] pcm_wptr        = 0;
-reg [12:0] pcm_rptr        = 0;
-reg [13:0] pcm_cnt         = 0;
+// 16384-word (8192 stereo samples = ~185.7ms @ 44.1kHz) PCM FIFO for MV2 audio
+(* ramstyle = "M10K" *) reg [15:0] pcm_fifo[16384];
+reg [13:0] pcm_wptr        = 0;
+reg [13:0] pcm_rptr        = 0;
+reg [14:0] pcm_cnt         = 0;
 reg  [8:0] pcm_div         = 0;
 reg        pcm_pop_seq     = 0;
 
@@ -145,6 +146,7 @@ wire active_slot_rom = slot_sel ? rom_active2 : rom_active1;
 wire new_rom_word    = io_enable && io_strobe && ((byte_cnt >= 1) && (spi_cmd == CMD_ZMX_ROM_DATA));
 wire new_mv2_word    = io_enable && io_strobe && ((byte_cnt >= 2) && (spi_cmd == CMD_ZMX_MV2_FRAME));
 wire new_pcm_word    = io_enable && io_strobe && (byte_cnt >= 1) && (spi_cmd == CMD_ZMX_MV2_AUDIO);
+wire pcm_push        = new_pcm_word && (pcm_cnt < 15'd16382);
 wire target_slot     = io_din[7] ? slot_sel : io_din[0];
 wire usr_reset_flag  = reset && !core_reset && !active_slot_rom;
 
@@ -254,8 +256,8 @@ always @(posedge clk_sys) begin
 			core_reset  <= 1'b0;
 		end
 
-		// PCM FIFO push & 44.1kHz stereo playback (21.47727MHz / 487 = 44,101Hz)
-		if (new_pcm_word) begin
+		// PCM FIFO push & exact 44.1kHz stereo playback (21.47727MHz / 487 = 44,101.17Hz: 486 div + 1 pop_seq)
+		if (pcm_push) begin
 			pcm_fifo[pcm_wptr] <= io_din;
 			pcm_wptr           <= pcm_wptr + 1'd1;
 		end
@@ -264,6 +266,7 @@ always @(posedge clk_sys) begin
 			pcm_wptr    <= 0;
 			pcm_rptr    <= 0;
 			pcm_cnt     <= 0;
+			pcm_div     <= 0;
 			pcm_pop_seq <= 0;
 			audio_l     <= 0;
 			audio_r     <= 0;
@@ -271,24 +274,22 @@ always @(posedge clk_sys) begin
 			pcm_pop_seq <= 1'b0;
 			audio_r     <= pcm_fifo[pcm_rptr];
 			pcm_rptr    <= pcm_rptr + 1'd1;
-			if (new_pcm_word) pcm_cnt <= pcm_cnt; // push 1 + pop 1
-			else              pcm_cnt <= pcm_cnt - 1'd1;
-		end else if (pcm_div >= 9'd486) begin
+			if (pcm_push) pcm_cnt <= pcm_cnt; // push 1 + pop 1
+			else          pcm_cnt <= pcm_cnt - 1'd1;
+		end else if (pcm_div >= 9'd485) begin
 			pcm_div <= 9'd0;
-			if (pcm_cnt >= 14'd2) begin
+			if (pcm_cnt >= 15'd2) begin
 				audio_l     <= pcm_fifo[pcm_rptr];
 				pcm_rptr    <= pcm_rptr + 1'd1;
 				pcm_pop_seq <= 1'b1;
-				if (new_pcm_word) pcm_cnt <= pcm_cnt; // push 1 + pop 1
-				else              pcm_cnt <= pcm_cnt - 1'd1;
+				if (pcm_push) pcm_cnt <= pcm_cnt; // push 1 + pop 1
+				else          pcm_cnt <= pcm_cnt - 1'd1;
 			end else begin
-				audio_l <= 16'd0;
-				audio_r <= 16'd0;
-				if (new_pcm_word) pcm_cnt <= pcm_cnt + 1'd1;
+				if (pcm_push) pcm_cnt <= pcm_cnt + 1'd1;
 			end
 		end else begin
 			pcm_div <= pcm_div + 1'd1;
-			if (new_pcm_word) pcm_cnt <= pcm_cnt + 1'd1;
+			if (pcm_push) pcm_cnt <= pcm_cnt + 1'd1;
 		end
 
 		// FIFO push on SPI word strobe
@@ -449,6 +450,10 @@ always @(posedge clk_sys) begin
 						ext_active     <= 0;
 						mv2_buf_active <= 1'b1;
 					end
+					CMD_ZMX_MV2_STATUS: begin
+						ext_active <= 1;
+						ext_dout   <= {1'b0, pcm_cnt};
+					end
 					default: begin
 						ext_active <= 0;
 					end
@@ -488,6 +493,10 @@ always @(posedge clk_sys) begin
 				end else if (spi_cmd == CMD_ZMX_MV2_SWAP) begin
 					// Word 1: switch Z80 read bank (io_din[0]) to the preloaded buffer
 					mv2_rbank <= io_din[0];
+				end else if (spi_cmd == CMD_ZMX_MV2_STATUS) begin
+					// Word 1: return exact hardware PCM FIFO word count
+					ext_active <= 1;
+					ext_dout   <= {1'b0, pcm_cnt};
 				end
 			end else begin
 				// Subsequent words (byte_cnt >= 2)
