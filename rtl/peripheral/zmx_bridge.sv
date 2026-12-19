@@ -122,6 +122,7 @@ reg [13:0] fifo_cnt        = 0;
 reg [15:0] cur_word        = 0;
 reg  [1:0] data_seq        = 0;
 reg        rom_end_pending = 0;
+reg        rom_no_reset    = 0;
 reg        mv2_page        = 0;
 reg        vram_end_pending = 0;
 
@@ -203,6 +204,7 @@ always @(posedge clk_sys) begin
 		fifo_rptr       <= 0;
 		fifo_cnt        <= 0;
 		rom_end_pending <= 0;
+		rom_no_reset    <= 0;
 		vram_dma        <= 0;
 		mv2_page        <= 0;
 		vram_end_pending <= 0;
@@ -318,7 +320,7 @@ always @(posedge clk_sys) begin
 						rom_req         <= 1'b0;
 						if (!rom_slot) rom_active1 <= 1'b1;
 						else           rom_active2 <= 1'b1;
-						reset_timer     <= 20'd500000; // Trigger ~23ms clean cold reset to boot game
+						if (!rom_no_reset) reset_timer <= 20'd500000; // ~23ms cold reset when requested
 					end else if (vram_end_pending) begin
 						vram_end_pending <= 1'b0;
 						vram_dma         <= 1'b0;
@@ -407,7 +409,7 @@ always @(posedge clk_sys) begin
 							rom_req <= 1'b0; // Release loader
 							if (!rom_slot) rom_active1 <= 1'b1;
 							else           rom_active2 <= 1'b1;
-							reset_timer <= 20'd500000; // Trigger ~23ms clean cold reset to boot game!
+							if (!rom_no_reset) reset_timer <= 20'd500000; // ~23ms cold reset when requested
 						end else begin
 							rom_end_pending <= 1'b1;
 						end
@@ -472,8 +474,9 @@ always @(posedge clk_sys) begin
 					slt_rdata_reg <= io_din[7:0];
 					req_pending <= 0; // Handshake: clear pending -> releases CPU WAIT
 				end else if (spi_cmd == CMD_ZMX_ROM_START) begin
-					// Word 1: [7:0] = slot (0=Slot 1, 1=Slot 2, bit7=auto slot_sel), [10:8] = mapper_type
-					rom_slot <= target_slot;
+					// Word 1: [7:0] = slot (0=Slot 1, 1=Slot 2, bit6=no_reset direct jump, bit7=auto slot_sel), [10:8] = mapper_type
+					rom_slot     <= target_slot;
+					rom_no_reset <= io_din[6];
 					if (!target_slot) begin
 						rom_map1    <= io_din[10:8];
 						rom_active1 <= 0;

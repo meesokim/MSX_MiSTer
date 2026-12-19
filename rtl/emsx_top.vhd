@@ -2062,7 +2062,7 @@ begin
     U31_1 : work.megaram
 	  port map (
 			clk21m => clk21m, 
-			reset  => reset, 
+			reset  => reset or pRomReq, 
 			clkena => cpucen, 
 			req    => Scc1Req, 
 			ack    => Scc1Ack, 
@@ -2087,7 +2087,7 @@ begin
     U31_2 : work.megaram
 	  port map (
 			clk21m => clk21m,
-			reset  => reset,
+			reset  => reset or pRomReq,
 			clkena => cpucen,
 			req    => Scc2Req,
 			ack    => Scc2Ack,
